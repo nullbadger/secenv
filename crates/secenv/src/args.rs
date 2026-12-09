@@ -384,7 +384,10 @@ impl ClapArgumentLoader {
 
 #[cfg(test)]
 mod tests {
-    use super::ClapArgumentLoader;
+    use super::{
+        ChildCommand,
+        ClapArgumentLoader,
+    };
 
     #[test]
     fn seal_accepts_a_direct_value_for_a_configured_file() {
@@ -488,5 +491,13 @@ mod tests {
         assert!(ClapArgumentLoader::root_command()
             .try_get_matches_from(["secenv", "unlock", "--timeout", "0", "--", "true"])
             .is_err());
+    }
+
+    #[test]
+    fn child_command_rejects_an_empty_program() {
+        assert!(ChildCommand::new(String::new(), Vec::new()).is_err());
+        let command = ChildCommand::new("sh".to_string(), vec!["-c".to_string()]).unwrap();
+        assert_eq!(command.program(), "sh");
+        assert_eq!(command.arguments(), &["-c".to_string()]);
     }
 }

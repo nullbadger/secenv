@@ -62,3 +62,24 @@ impl ReferenceBuilder {
         commands
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_markdown_manpages_and_shell_completions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let builder = ReferenceBuilder;
+        builder.build_markdown(directory.path())?;
+        builder.build_manpages(directory.path())?;
+        builder.build_shell_completion(directory.path(), &Shell::Bash)?;
+
+        let markdown = std::fs::read_to_string(directory.path().join("secenv-unlock.md"))?;
+        assert!(markdown.contains("unlock"), "{markdown}");
+        assert!(std::fs::metadata(directory.path().join("secenv-unlock.1"))?.len() > 0);
+        let completion = std::fs::read_to_string(directory.path().join("secenv.bash"))?;
+        assert!(completion.contains("secenv"), "{completion}");
+        Ok(())
+    }
+}

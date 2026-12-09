@@ -187,4 +187,30 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn authentication_errors_fail_closed_and_name_the_cause() {
+        assert!(error_from_code(kLAErrorUserCancel as NSInteger)
+            .to_string()
+            .contains("cancelled"));
+        assert!(error_from_code(kLAErrorNotInteractive as NSInteger)
+            .to_string()
+            .contains("interactive"));
+        assert!(error_from_code(kLAErrorBiometryLockout as NSInteger)
+            .to_string()
+            .contains("Touch ID"));
+        assert!(error_from_code(NSInteger::MAX).to_string().contains("failed"));
+        assert!(PromptResult {
+            success: false,
+            code: None
+        }
+        .into_result()
+        .is_err());
+        assert!(PromptResult {
+            success: true,
+            code: Some(kLAErrorUserCancel as NSInteger)
+        }
+        .into_result()
+        .is_ok());
+    }
 }

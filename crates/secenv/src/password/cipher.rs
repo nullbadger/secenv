@@ -37,9 +37,9 @@ const ITERATIONS: u32 = 2;
 const PARALLELISM: u32 = 1;
 const AAD: &[u8] = b"secenv:argon2id-xchacha20-poly1305:v1";
 
-pub(crate) struct PasswordCipher;
+pub(crate) struct Cipher;
 
-impl PasswordCipher {
+impl Cipher {
     pub(crate) fn encrypt(passphrase: &str, plaintext: &str) -> Result<Vec<u8>> {
         Self::validate_passphrase(passphrase)?;
 
@@ -132,30 +132,32 @@ mod tests {
 
     #[test]
     fn round_trips_and_uses_random_salt_and_nonce() -> Result<()> {
-        let first = PasswordCipher::encrypt("correct horse battery staple", "sealed value")?;
-        let second = PasswordCipher::encrypt("correct horse battery staple", "sealed value")?;
+        let first = Cipher::encrypt("correct horse battery staple", "sealed value")?;
+        let second = Cipher::encrypt("correct horse battery staple", "sealed value")?;
 
         assert_ne!(first, second);
-        assert_eq!(
-            PasswordCipher::decrypt("correct horse battery staple", &first)?,
-            "sealed value"
-        );
+        assert_eq!(Cipher::decrypt("correct horse battery staple", &first)?, "sealed value");
         Ok(())
     }
 
     #[test]
     fn rejects_wrong_passphrase_tampering_and_invalid_format() -> Result<()> {
-        let payload = PasswordCipher::encrypt("correct password", "sealed value")?;
-        assert!(PasswordCipher::decrypt("wrong password", &payload).is_err());
+        let payload = Cipher::encrypt("correct password", "sealed value")?;
+        assert!(Cipher::decrypt("wrong password", &payload).is_err());
 
         let mut tampered = payload.clone();
         *tampered.last_mut().unwrap() ^= 1;
-        assert!(PasswordCipher::decrypt("correct password", &tampered).is_err());
-        assert!(PasswordCipher::decrypt("correct password", &[FORMAT_VERSION]).is_err());
+        assert!(Cipher::decrypt("correct password", &tampered).is_err());
+        assert!(Cipher::decrypt("correct password", &[FORMAT_VERSION]).is_err());
+        assert!(Cipher::encrypt("", "sealed value")
+            .unwrap_err()
+            .to_string()
+            .contains("empty"));
+        assert!(Cipher::decrypt("", &payload).is_err());
 
         let mut unsupported = payload;
         unsupported[0] = FORMAT_VERSION + 1;
-        assert!(PasswordCipher::decrypt("correct password", &unsupported).is_err());
+        assert!(Cipher::decrypt("correct password", &unsupported).is_err());
         Ok(())
     }
 }

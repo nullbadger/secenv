@@ -9,10 +9,6 @@ use {
             GcpSecretManager,
             GcpSecretSpec,
         },
-        gpg::{
-            GpgKeySpec,
-            GpgManager,
-        },
         sealed::ResolvedSealedSecret,
     },
     anyhow::{
@@ -52,14 +48,17 @@ impl fmt::Debug for EncodedValue {
 
 impl EncodedValue {
     pub(crate) fn decode(&self) -> Result<String> {
-        match self {
-            | EncodedValue::Literal(value) => Ok(value.clone()),
-            | EncodedValue::Base64(value) => {
-                let decoded_bytes = base64::engine::general_purpose::STANDARD
-                    .decode(value)
-                    .context("Failed to decode base64 value")?;
+        let decoded = self.decode_bytes()?;
+        String::from_utf8(decoded).context("Decoded value is not valid UTF-8")
+    }
 
-                Ok(String::from_utf8(decoded_bytes).context("Decoded value is not valid UTF-8")?)
+    pub(crate) fn decode_bytes(&self) -> Result<Vec<u8>> {
+        match self {
+            | EncodedValue::Literal(value) => Ok(value.as_bytes().to_vec()),
+            | EncodedValue::Base64(value) => {
+                base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .context("Failed to decode base64 value")
             },
         }
     }
@@ -86,9 +85,6 @@ pub(crate) enum SecretAllocation {
     Literal(EncodedValue),
     File(String),
     Env(String),
-    Gpg {
-        fingerprint: String,
-    },
     Gcp {
         secret: String,
         version: Option<String>,
@@ -98,6 +94,48 @@ pub(crate) enum SecretAllocation {
         version: Option<String>,
         region: Option<String>,
     },
+    /// RSA key on a PKCS#11 token. The PIN is prompted for and is not stored.
+    Pkcs11(Pkcs11Key),
+}
+
+/// A PKCS#11 token key, such as a YubiKey PIV key. `module` is the local
+/// library path. `id` is the hex CKA_ID; YubiKey PIV key-management is `03`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) struct Pkcs11Key {
+    pub(crate) module: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) slot: Option<u64>,
+}
+
+impl Pkcs11Key {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.module.is_empty() || self.module.contains('\0') {
+            anyhow::bail!("PKCS#11 module path must be a non-empty path to a local library");
+        }
+        if let Some(id) = self.id.as_deref() {
+            if id.is_empty() || id.contains('\0') {
+                anyhow::bail!("PKCS#11 id must not be empty");
+            }
+        }
+        if let Some(label) = self.label.as_deref() {
+            if label.is_empty() || label.contains('\0') {
+                anyhow::bail!("PKCS#11 label must not be empty");
+            }
+        }
+        if let Some(serial) = self.serial.as_deref() {
+            if serial.is_empty() || serial.contains('\0') {
+                anyhow::bail!("PKCS#11 serial must not be empty");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for SecretAllocation {
@@ -106,9 +144,11 @@ impl fmt::Debug for SecretAllocation {
             | SecretAllocation::Literal(_) => f.write_str("Literal(<redacted>)"),
             | SecretAllocation::File(path) => write!(f, "File({})", path),
             | SecretAllocation::Env(variable) => write!(f, "Env(variable={})", variable),
-            | SecretAllocation::Gpg { fingerprint } => write!(f, "Gpg(fingerprint={})", fingerprint),
             | SecretAllocation::Gcp { secret, .. } => write!(f, "Gcp(secret={})", secret),
             | SecretAllocation::Aws { secret, .. } => write!(f, "Aws(secret={})", secret),
+            | SecretAllocation::Pkcs11(key) => {
+                write!(f, "Pkcs11(module={}, id={:?})", key.module, key.id)
+            },
         }
     }
 }
@@ -122,12 +162,6 @@ impl SecretAllocation {
             },
             | SecretAllocation::Env(variable) => {
                 Self::resolve_environment_variable_with(variable, |name| std::env::var(name))
-            },
-            | SecretAllocation::Gpg { fingerprint } => {
-                let spec = GpgKeySpec::new(fingerprint.clone())?;
-                GpgManager
-                    .export_private_key(&spec, removed_env_vars)
-                    .context("Failed to export GPG private key")
             },
             | SecretAllocation::Gcp { secret, version } => {
                 let spec = GcpSecretSpec {
@@ -152,13 +186,18 @@ impl SecretAllocation {
                     .access_secret(&spec, removed_env_vars)
                     .context("Failed to access AWS secret")
             },
+            | SecretAllocation::Pkcs11(_) => {
+                anyhow::bail!(
+                    "A PKCS#11 token key is not a string secret. Use it as secret.ssh.pkcs11, not as a passphrase."
+                )
+            },
         }
     }
 
     pub(crate) fn environment_variable(&self) -> Option<&str> {
         match self {
             | Self::Env(variable) => Some(variable),
-            | Self::Literal(_) | Self::File(_) | Self::Gpg { .. } | Self::Gcp { .. } | Self::Aws { .. } => None,
+            | Self::Literal(_) | Self::File(_) | Self::Gcp { .. } | Self::Aws { .. } | Self::Pkcs11(_) => None,
         }
     }
 
@@ -189,14 +228,13 @@ pub(crate) struct SecretAllocationWrapper {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Secret {
-    #[serde(rename = "pgp")]
-    Pgp(SecretAllocationWrapper),
+    Ssh(SecretAllocationWrapper),
 }
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            | Secret::Pgp(alloc) => write!(f, "Pgp({:?})", alloc),
+            | Secret::Ssh(alloc) => write!(f, "Ssh({:?})", alloc),
         }
     }
 }
@@ -255,33 +293,13 @@ impl Manifest {
     }
 
     pub(crate) fn validate_version(&self) -> Result<()> {
-        let cli_version = Version::parse(env!("CARGO_PKG_VERSION")).context("Failed to parse CLI version")?;
-
+        // Local development builds are 0.0.0 and must still load example configs.
         #[cfg(debug_assertions)]
         if env!("CARGO_PKG_VERSION") == "0.0.0" {
             return Ok(());
         }
 
-        let config_version =
-            Version::parse(&self.version).context(format!("Invalid version format in config: '{}'", self.version))?;
-
-        if config_version.major != cli_version.major {
-            return Err(anyhow::anyhow!(
-                "Config version {} is incompatible with CLI version {}. Major version mismatch.",
-                config_version,
-                cli_version
-            ));
-        }
-
-        if config_version > cli_version {
-            return Err(anyhow::anyhow!(
-                "Config version {} is newer than CLI version {}. Please upgrade the CLI.",
-                config_version,
-                cli_version
-            ));
-        }
-
-        Ok(())
+        ensure_compatible_version(env!("CARGO_PKG_VERSION"), &self.version)
     }
 
     fn validate_profiles(&self) -> Result<()> {
@@ -334,12 +352,12 @@ impl Manifest {
         vars.insert("SECRET_TOKEN_EXAMPLE".to_string(), ContentWrapper {
             inner: Content::Secure {
                 secret: SecretWrapper {
-                    inner: Secret::Pgp(SecretAllocationWrapper {
-                        inner: SecretAllocation::File("/path/to/private.key".to_string()),
+                    inner: Secret::Ssh(SecretAllocationWrapper {
+                        inner: SecretAllocation::File("/path/to/id_ed25519".to_string()),
                     }),
                 },
                 value: EncodedValueWrapper {
-                    inner: EncodedValue::Literal("-----BEGIN PGP MESSAGE-----...".to_string()),
+                    inner: EncodedValue::Literal("-----BEGIN AGE ENCRYPTED FILE-----...".to_string()),
                 },
             },
         });
@@ -347,30 +365,15 @@ impl Manifest {
         vars.insert("API_KEY_EXAMPLE".to_string(), ContentWrapper {
             inner: Content::Secure {
                 secret: SecretWrapper {
-                    inner: Secret::Pgp(SecretAllocationWrapper {
+                    inner: Secret::Ssh(SecretAllocationWrapper {
                         inner: SecretAllocation::Gcp {
-                            secret: "projects/myproject/secrets/my-pgp-key".to_string(),
+                            secret: "projects/myproject/secrets/my-ssh-key".to_string(),
                             version: Some("latest".to_string()),
                         },
                     }),
                 },
                 value: EncodedValueWrapper {
-                    inner: EncodedValue::Base64("<base64-encoded-ASCII-armored-message>".to_string()),
-                },
-            },
-        });
-
-        vars.insert("GPG_ENCRYPTED_EXAMPLE".to_string(), ContentWrapper {
-            inner: Content::Secure {
-                secret: SecretWrapper {
-                    inner: Secret::Pgp(SecretAllocationWrapper {
-                        inner: SecretAllocation::Gpg {
-                            fingerprint: "1E1BAC706C352094D490D5393F5167F1F3002043".to_string(),
-                        },
-                    }),
-                },
-                value: EncodedValueWrapper {
-                    inner: EncodedValue::Base64("<base64-encoded-ASCII-armored-message>".to_string()),
+                    inner: EncodedValue::Base64("<base64-encoded-age-file>".to_string()),
                 },
             },
         });
@@ -384,12 +387,12 @@ impl Manifest {
         files.insert("./credentials.key".to_string(), ContentWrapper {
             inner: Content::Secure {
                 secret: SecretWrapper {
-                    inner: Secret::Pgp(SecretAllocationWrapper {
-                        inner: SecretAllocation::File("/path/to/private.key".to_string()),
+                    inner: Secret::Ssh(SecretAllocationWrapper {
+                        inner: SecretAllocation::File("/path/to/id_ed25519".to_string()),
                     }),
                 },
                 value: EncodedValueWrapper {
-                    inner: EncodedValue::Literal("-----BEGIN PGP MESSAGE-----...".to_string()),
+                    inner: EncodedValue::Literal("-----BEGIN AGE ENCRYPTED FILE-----...".to_string()),
                 },
             },
         });
@@ -454,6 +457,23 @@ pub(crate) struct ManifestProfile {
     pub(crate) env: ManifestEnv,
 }
 
+fn ensure_compatible_version(cli_version: &str, config_version: &str) -> Result<()> {
+    let cli_version = Version::parse(cli_version).context("Failed to parse CLI version")?;
+    let config_version = Version::parse(config_version)
+        .with_context(|| format!("Invalid version format in config: '{config_version}'"))?;
+    if config_version.major != cli_version.major {
+        anyhow::bail!(
+            "Config version {config_version} is incompatible with CLI version {cli_version}. Major version mismatch."
+        );
+    }
+    if config_version > cli_version {
+        anyhow::bail!(
+            "Config version {config_version} is newer than CLI version {cli_version}. Please upgrade the CLI."
+        );
+    }
+    Ok(())
+}
+
 impl ManifestProfile {
     fn validate(&self) -> Result<()> {
         if let Some(auth) = &self.auth {
@@ -515,17 +535,44 @@ impl SealedFiles {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SealedSecret {
-    Pgp(SecretAllocationWrapper),
-    Argon2idXchacha20Poly1305(SecretAllocationWrapper),
+    Ssh(SecretAllocationWrapper),
+    Argon2id(Argon2id),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Argon2id {
+    Xchacha20(Xchacha20),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Xchacha20 {
+    Poly1305(SecretAllocationWrapper),
+}
+
+impl SealedSecret {
+    pub(crate) fn allocation(&self) -> &SecretAllocationWrapper {
+        match self {
+            | Self::Ssh(allocation) | Self::Argon2id(Argon2id::Xchacha20(Xchacha20::Poly1305(allocation))) => {
+                allocation
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn password(inner: SecretAllocation) -> Self {
+        Self::Argon2id(Argon2id::Xchacha20(Xchacha20::Poly1305(SecretAllocationWrapper {
+            inner,
+        })))
+    }
 }
 
 impl fmt::Debug for SealedSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            | Self::Pgp(allocation) => write!(f, "Pgp({:?})", allocation),
-            | Self::Argon2idXchacha20Poly1305(allocation) => {
-                write!(f, "Argon2idXchacha20Poly1305({:?})", allocation)
-            },
+            | Self::Ssh(allocation) => write!(f, "Ssh({:?})", allocation),
+            | Self::Argon2id(allocation) => write!(f, "Argon2id({:?})", allocation),
         }
     }
 }
@@ -539,11 +586,7 @@ pub(crate) struct SealedSecretWrapper {
 
 impl SealedSecretWrapper {
     fn environment_variable(&self) -> Option<&str> {
-        match &self.inner {
-            | SealedSecret::Pgp(allocation) | SealedSecret::Argon2idXchacha20Poly1305(allocation) => {
-                allocation.inner.environment_variable()
-            },
-        }
+        self.inner.allocation().inner.environment_variable()
     }
 }
 
@@ -687,35 +730,23 @@ impl fmt::Debug for Content {
 impl Content {
     pub(crate) fn resolve(
         &self,
-        pgp_manager: &mut crate::pgp::PgpManager,
+        ssh_keys: &mut crate::ssh::SshKeyManager,
         removed_env_vars: &[String],
     ) -> Result<String> {
         match self {
             | Content::Plain(encoded_value) => encoded_value.decode(),
             | Content::Secure { secret, value } => {
-                let encrypted_data = value.inner.decode()?;
-
+                let ciphertext = value.inner.decode_bytes()?;
                 match &secret.inner {
-                    | Secret::Pgp(allocation_wrapper) => {
-                        match &allocation_wrapper.inner {
-                            | SecretAllocation::Gpg { fingerprint } => {
-                                let spec = GpgKeySpec::new(fingerprint.clone())?;
-                                GpgManager
-                                    .decrypt_data(&spec, &encrypted_data, removed_env_vars)
-                                    .context("Failed to decrypt value with GPG")
-                            },
-                            | _ => {
-                                let pgp_key = Zeroizing::new(allocation_wrapper.inner.resolve(removed_env_vars)?);
-                                pgp_manager
-                                    .decrypt(pgp_key.as_str(), &encrypted_data)
-                                    .context("Failed to decrypt value with PGP key")
-                            },
-                        }
+                    | Secret::Ssh(allocation_wrapper) => {
+                        ssh_keys
+                            .decrypt_allocation(&allocation_wrapper.inner, &ciphertext, removed_env_vars)
+                            .context("Failed to decrypt value with SSH key")
                     },
                 }
             },
             | Content::Sealed { secret, value } => {
-                ResolvedSealedSecret::load(secret, removed_env_vars)?.open_marker(value, pgp_manager)
+                ResolvedSealedSecret::load(secret, removed_env_vars)?.open_marker(value, ssh_keys)
             },
             | Content::File(file_path) => {
                 std::fs::read_to_string(file_path).context(format!("Failed to read file: {}", file_path))
@@ -749,24 +780,24 @@ impl Content {
     pub(crate) fn seal(
         &self,
         plaintext: &str,
-        pgp_manager: &crate::pgp::PgpManager,
+        ssh_keys: &crate::ssh::SshKeyManager,
         removed_env_vars: &[String],
     ) -> Result<String> {
         let Self::Sealed { secret, .. } = self else {
             anyhow::bail!("Environment variable is not configured as a sealed value");
         };
-        ResolvedSealedSecret::load(secret, removed_env_vars)?.seal_marker(plaintext, pgp_manager)
+        ResolvedSealedSecret::load(secret, removed_env_vars)?.seal_marker(plaintext, ssh_keys)
     }
 
     pub(crate) fn resolve_temporary_file(
         &self,
-        pgp_manager: &mut crate::pgp::PgpManager,
+        ssh_keys: &mut crate::ssh::SshKeyManager,
         removed_env_vars: &[String],
     ) -> Result<String> {
         if matches!(self, Self::Sealed { .. }) {
             anyhow::bail!("Sealed inline content is supported only for profile environment variables");
         }
-        self.resolve(pgp_manager, removed_env_vars)
+        self.resolve(ssh_keys, removed_env_vars)
     }
 }
 
@@ -782,7 +813,7 @@ impl ContentWrapper {
         match &self.inner {
             | Content::Secure { secret, .. } => {
                 match &secret.inner {
-                    | Secret::Pgp(allocation) => allocation.inner.environment_variable(),
+                    | Secret::Ssh(allocation) => allocation.inner.environment_variable(),
                 }
             },
             | Content::Sealed { secret, .. } => secret.environment_variable(),
@@ -880,12 +911,12 @@ mod tests {
             version = "0.0.0"
             profiles.default.env.vars {
               API_TOKEN.sealed {
-                secret.pgp.gcp.secret = "projects/example/secrets/pgp-key"
-                value = "ENC[PGP,Y2lwaGVydGV4dA==]"
+                secret.ssh.gcp.secret = "projects/example/secrets/ssh-key"
+                value = "ENC[SSH,Y2lwaGVydGV4dA==]"
               }
               DATABASE_PASSWORD.sealed {
-                secret.argon2id_xchacha20_poly1305.env = "SECENV_DATABASE_PASSPHRASE"
-                value = "ENC[ARGON2ID-XCHACHA20-POLY1305,Y2lwaGVydGV4dA==]"
+                secret.argon2id.xchacha20.poly1305.env = "SECENV_DATABASE_PASSPHRASE"
+                value = "ENC[ARGON2ID.XCHACHA20.POLY1305,Y2lwaGVydGV4dA==]"
               }
             }
             "#,
@@ -894,7 +925,7 @@ mod tests {
         let vars = &manifest.profiles["default"].env.vars;
         assert!(matches!(vars["API_TOKEN"].inner, Content::Sealed {
             secret: SealedSecretWrapper {
-                inner: SealedSecret::Pgp(_),
+                inner: SealedSecret::Ssh(_),
             },
             ..
         }));
@@ -902,10 +933,10 @@ mod tests {
             &vars["DATABASE_PASSWORD"].inner,
             Content::Sealed {
                 secret: SealedSecretWrapper {
-                    inner: SealedSecret::Argon2idXchacha20Poly1305(_),
+                    inner: SealedSecret::Argon2id(_),
                 },
                 value,
-            } if value.starts_with("ENC[ARGON2ID-XCHACHA20-POLY1305,")
+            } if value.starts_with("ENC[ARGON2ID.XCHACHA20.POLY1305,")
         ));
         Ok(())
     }
@@ -913,37 +944,37 @@ mod tests {
     #[test]
     fn seals_and_opens_inline_profile_environment_values() -> Result<()> {
         let secret = SealedSecretWrapper {
-            inner: SealedSecret::Argon2idXchacha20Poly1305(SecretAllocationWrapper {
-                inner: SecretAllocation::Literal(EncodedValue::Literal("high-entropy-passphrase".to_string())),
-            }),
+            inner: SealedSecret::password(SecretAllocation::Literal(EncodedValue::Literal(
+                "high-entropy-passphrase".to_string(),
+            ))),
         };
         let placeholder = Content::Sealed {
             secret: secret.clone(),
             value: String::new(),
         };
-        let pgp_manager = crate::pgp::PgpManager::default();
-        let marker = placeholder.seal("database-password", &pgp_manager, &[])?;
+        let ssh_keys = crate::ssh::SshKeyManager::default();
+        let marker = placeholder.seal("database-password", &ssh_keys, &[])?;
         let content = Content::Sealed {
             secret: secret.clone(),
             value: marker,
         };
-        let mut pgp_manager = crate::pgp::PgpManager::default();
-        assert_eq!(content.resolve(&mut pgp_manager, &[])?, "database-password");
+        let mut ssh_keys = crate::ssh::SshKeyManager::default();
+        assert_eq!(content.resolve(&mut ssh_keys, &[])?, "database-password");
 
         let unmarked = Content::Sealed {
             secret: secret.clone(),
             value: "database-password".to_string(),
         };
-        assert!(unmarked.resolve(&mut pgp_manager, &[]).is_err());
+        assert!(unmarked.resolve(&mut ssh_keys, &[]).is_err());
 
         let mismatched = Content::Sealed {
             secret,
-            value: "ENC[PGP,Y2lwaGVydGV4dA==]".to_string(),
+            value: "ENC[SSH,Y2lwaGVydGV4dA==]".to_string(),
         };
-        assert!(format!("{:#}", mismatched.resolve(&mut pgp_manager, &[]).unwrap_err())
-            .contains("configured for ARGON2ID-XCHACHA20-POLY1305"));
+        assert!(format!("{:#}", mismatched.resolve(&mut ssh_keys, &[]).unwrap_err())
+            .contains("configured for ARGON2ID.XCHACHA20.POLY1305"));
         assert!(mismatched
-            .resolve_temporary_file(&mut pgp_manager, &[])
+            .resolve_temporary_file(&mut ssh_keys, &[])
             .unwrap_err()
             .to_string()
             .contains("only for profile environment variables"));
@@ -961,11 +992,11 @@ mod tests {
                   temporary = {
                     sealed = {
                       secret = {
-                        argon2id_xchacha20_poly1305 = {
+                        argon2id.xchacha20.poly1305 = {
                           env = "SHOULD_NOT_BE_READ"
                         }
                       }
-                      value = "ENC[ARGON2ID-XCHACHA20-POLY1305,Y2lwaGVydGV4dA==]"
+                      value = "ENC[ARGON2ID.XCHACHA20.POLY1305,Y2lwaGVydGV4dA==]"
                     }
                   }
                 }
@@ -991,13 +1022,13 @@ mod tests {
             profiles.default.sealed {
               files {
                 "./application.conf" {
-                  secret.pgp.gcp.secret = "projects/example/secrets/application-pgp-key"
+                  secret.ssh.gcp.secret = "projects/example/secrets/application-ssh-key"
                 }
               }
               templates {
                 "./credentials.json" {
                   source = "./credentials.json.sealed"
-                  secret.argon2id_xchacha20_poly1305.gcp.secret = "projects/example/secrets/credentials-passphrase"
+                  secret.argon2id.xchacha20.poly1305.gcp.secret = "projects/example/secrets/credentials-passphrase"
                 }
               }
             }
@@ -1019,15 +1050,15 @@ mod tests {
         assert!(sealed.files.contains_key("./application.conf"));
         assert!(matches!(
             sealed.files["./application.conf"].secret.inner,
-            SealedSecret::Pgp(SecretAllocationWrapper {
+            SealedSecret::Ssh(SecretAllocationWrapper {
                 inner: SecretAllocation::Gcp { .. }
             })
         ));
         assert!(matches!(
             sealed.templates["./credentials.json"].secret.inner,
-            SealedSecret::Argon2idXchacha20Poly1305(SecretAllocationWrapper {
-                inner: SecretAllocation::Gcp { .. }
-            })
+            SealedSecret::Argon2id(Argon2id::Xchacha20(Xchacha20::Poly1305(SecretAllocationWrapper {
+                inner: SecretAllocation::Gcp { .. },
+            })))
         ));
         Ok(())
     }
@@ -1040,13 +1071,13 @@ mod tests {
             profiles.default.sealed {
               files {
                 "./application.conf" {
-                  secret.pgp.env = "SECENV_PGP_KEY"
+                  secret.ssh.env = "SECENV_SSH_KEY"
                 }
               }
               templates {
                 "./credentials.json" {
                   source = "./credentials.json.sealed"
-                  secret.argon2id_xchacha20_poly1305.env = "SECENV_PASSWORD"
+                  secret.argon2id.xchacha20.poly1305.env = "SECENV_PASSWORD"
                 }
               }
             }
@@ -1059,19 +1090,19 @@ mod tests {
             .context("Missing sealed configuration")?;
         assert!(matches!(
             &sealed.files["./application.conf"].secret.inner,
-            SealedSecret::Pgp(SecretAllocationWrapper {
+            SealedSecret::Ssh(SecretAllocationWrapper {
                 inner: SecretAllocation::Env(variable),
-            }) if variable == "SECENV_PGP_KEY"
+            }) if variable == "SECENV_SSH_KEY"
         ));
         assert!(matches!(
             &sealed.templates["./credentials.json"].secret.inner,
-            SealedSecret::Argon2idXchacha20Poly1305(SecretAllocationWrapper {
+            SealedSecret::Argon2id(Argon2id::Xchacha20(Xchacha20::Poly1305(SecretAllocationWrapper {
                 inner: SecretAllocation::Env(variable),
-            }) if variable == "SECENV_PASSWORD"
+            }))) if variable == "SECENV_PASSWORD"
         ));
         let mut variables = sealed.environment_variables().collect::<Vec<_>>();
         variables.sort_unstable();
-        assert_eq!(variables, vec!["SECENV_PASSWORD", "SECENV_PGP_KEY"]);
+        assert_eq!(variables, vec!["SECENV_PASSWORD", "SECENV_SSH_KEY"]);
         Ok(())
     }
 
@@ -1083,24 +1114,24 @@ mod tests {
             profiles.default {
               sealed.files {
                 "./application.conf" {
-                  secret.pgp.env = "SECENV_SEALED_KEY"
+                  secret.ssh.env = "SECENV_SEALED_KEY"
                 }
               }
               files {
                 "./temporary.txt" {
                   secure {
-                    secret.pgp.env = "SECENV_FILE_KEY"
+                    secret.ssh.env = "SECENV_FILE_KEY"
                     value.literal = "encrypted"
                   }
                 }
               }
               env.vars.TOKEN.secure {
-                secret.pgp.env = "SECENV_ENV_KEY"
+                secret.ssh.env = "SECENV_ENV_KEY"
                 value.literal = "encrypted"
               }
               env.vars.PASSWORD.sealed {
-                secret.argon2id_xchacha20_poly1305.env = "SECENV_PASSWORD_KEY"
-                value = "ENC[ARGON2ID-XCHACHA20-POLY1305,Y2lwaGVydGV4dA==]"
+                secret.argon2id.xchacha20.poly1305.env = "SECENV_PASSWORD_KEY"
+                value = "ENC[ARGON2ID.XCHACHA20.POLY1305,Y2lwaGVydGV4dA==]"
               }
             }
             "#,
@@ -1116,6 +1147,39 @@ mod tests {
             "SECENV_PASSWORD_KEY",
             "SECENV_SEALED_KEY"
         ]);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_a_pkcs11_ssh_key_and_rejects_it_as_a_passphrase() -> Result<()> {
+        let manifest: Manifest = hocon::de::from_str(
+            r#"
+            version = "0.0.0"
+            profiles.local.env.vars.TOKEN.sealed {
+              secret.ssh.pkcs11 {
+                module = "/opt/homebrew/lib/libykcs11.dylib"
+                id = "03"
+                serial = "123456"
+              }
+              value = "ENC[SSH,Y2lwaGVydGV4dA==]"
+            }
+            "#,
+        )?;
+        let secret = match &manifest.profiles["local"].env.vars["TOKEN"].inner {
+            | Content::Sealed { secret, .. } => &secret.inner,
+            | _ => anyhow::bail!("expected a sealed value"),
+        };
+        assert!(matches!(
+            secret,
+            SealedSecret::Ssh(SecretAllocationWrapper {
+                inner: SecretAllocation::Pkcs11(key),
+            }) if key.id.as_deref() == Some("03")
+        ));
+        let SealedSecret::Ssh(allocation) = secret else {
+            anyhow::bail!("expected an SSH secret");
+        };
+        let error = allocation.inner.resolve(&[]).unwrap_err();
+        assert!(error.to_string().contains("not a string secret"));
         Ok(())
     }
 
@@ -1143,6 +1207,66 @@ mod tests {
             "Environment variable 'SECENV_PASSWORD' is not valid Unicode"
         );
         assert!(!invalid.to_string().contains("hidden-value"));
+        assert!(SecretAllocation::resolve_environment_variable_with("A=B", |_| Ok(String::new())).is_err());
+        assert!(SecretAllocation::resolve_environment_variable_with("", |_| Ok(String::new())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn version_compatibility_rejects_a_newer_or_different_major_config() {
+        assert!(ensure_compatible_version("1.2.0", "1.2.0").is_ok());
+        assert!(ensure_compatible_version("1.2.0", "1.1.9").is_ok());
+        assert!(ensure_compatible_version("1.2.0", "1.3.0")
+            .unwrap_err()
+            .to_string()
+            .contains("newer"));
+        assert!(ensure_compatible_version("1.2.0", "2.0.0")
+            .unwrap_err()
+            .to_string()
+            .contains("Major"));
+        assert!(ensure_compatible_version("1.2.0", "not-a-version").is_err());
+    }
+
+    #[test]
+    fn debug_output_redacts_secret_material_and_file_sources_keep_exact_bytes() -> Result<()> {
+        let allocation = SecretAllocation::Literal(EncodedValue::Literal("super-secret".to_string()));
+        let rendered = format!("{allocation:?}");
+        assert!(rendered.contains("redacted"), "{rendered}");
+        assert!(!rendered.contains("super-secret"));
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("secret.txt");
+        std::fs::write(&path, "value\n")?;
+        let from_file = SecretAllocation::File(path.display().to_string()).resolve(&[])?;
+        assert_eq!(from_file, "value\n");
+
+        let invalid = EncodedValue::Base64("!!!!".to_string());
+        assert!(invalid.decode().is_err());
+        let binary = EncodedValue::Base64(base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe]));
+        assert!(binary.decode().unwrap_err().to_string().contains("UTF-8"));
+        Ok(())
+    }
+
+    #[test]
+    fn load_rejects_a_sealed_temporary_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("secenv.conf");
+        std::fs::write(
+            &path,
+            concat!(
+                "version = \"0.0.0\"\n",
+                "profiles.local.files {\n",
+                "  \"./secret.txt\" {\n",
+                "    sealed {\n",
+                "      secret.ssh.literal.literal = \"ssh-ed25519 AAAA comment\"\n",
+                "      value = \"ENC[SSH,YQ==]\"\n",
+                "    }\n",
+                "  }\n",
+                "}\n"
+            ),
+        )?;
+        let error = Manifest::load(path).unwrap_err();
+        assert!(format!("{error:#}").contains("supported only"), "{error:#}");
         Ok(())
     }
 
@@ -1153,16 +1277,16 @@ mod tests {
             version = "0.0.0"
             profiles.default.sealed.files {
               "./literal.conf" {
-                secret.pgp.literal.literal = "certificate"
+                secret.ssh.literal.literal = "ssh-ed25519 AAAA comment"
               }
               "./file.conf" {
-                secret.argon2id_xchacha20_poly1305.file = "password.txt"
+                secret.argon2id.xchacha20.poly1305.file = "password.txt"
               }
-              "./gpg.conf" {
-                secret.pgp.gpg.fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
+              "./aws-ssh.conf" {
+                secret.ssh.aws.secret = "application/ssh-key"
               }
               "./aws.conf" {
-                secret.argon2id_xchacha20_poly1305.aws.secret = "application/password"
+                secret.argon2id.xchacha20.poly1305.aws.secret = "application/password"
               }
             }
             "#,
@@ -1175,27 +1299,27 @@ mod tests {
             .files;
         assert!(matches!(
             files["./literal.conf"].secret.inner,
-            SealedSecret::Pgp(SecretAllocationWrapper {
+            SealedSecret::Ssh(SecretAllocationWrapper {
                 inner: SecretAllocation::Literal(EncodedValue::Literal(_)),
             })
         ));
         assert!(matches!(
             files["./file.conf"].secret.inner,
-            SealedSecret::Argon2idXchacha20Poly1305(SecretAllocationWrapper {
+            SealedSecret::Argon2id(Argon2id::Xchacha20(Xchacha20::Poly1305(SecretAllocationWrapper {
                 inner: SecretAllocation::File(_),
-            })
+            })))
         ));
         assert!(matches!(
-            files["./gpg.conf"].secret.inner,
-            SealedSecret::Pgp(SecretAllocationWrapper {
-                inner: SecretAllocation::Gpg { .. },
+            files["./aws-ssh.conf"].secret.inner,
+            SealedSecret::Ssh(SecretAllocationWrapper {
+                inner: SecretAllocation::Aws { .. },
             })
         ));
         assert!(matches!(
             files["./aws.conf"].secret.inner,
-            SealedSecret::Argon2idXchacha20Poly1305(SecretAllocationWrapper {
+            SealedSecret::Argon2id(Argon2id::Xchacha20(Xchacha20::Poly1305(SecretAllocationWrapper {
                 inner: SecretAllocation::Aws { .. },
-            })
+            })))
         ));
         Ok(())
     }

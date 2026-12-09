@@ -2,17 +2,17 @@ mod args;
 mod auth;
 mod aws;
 mod gcp;
-mod gpg;
 mod manifest;
-mod password_cipher;
-mod pgp;
+mod password;
+mod pkcs11;
 mod process;
 mod reference;
 mod sealed;
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-mod system_linux;
-#[cfg(target_os = "macos")]
-mod system_macos;
+mod ssh;
+mod system;
+
+#[cfg(test)]
+mod cli;
 
 use {
     anyhow::{
@@ -68,7 +68,7 @@ async fn main() -> Result<ExitCode> {
         } => {
             manifest.warn_if_insecure_permissions();
 
-            let mut pgp_manager = crate::pgp::PgpManager::default();
+            let mut ssh_keys = crate::ssh::SshKeyManager::default();
 
             let profile = manifest
                 .profiles
@@ -94,7 +94,7 @@ async fn main() -> Result<ExitCode> {
             for (key, value) in profile.env.vars.iter() {
                 let value = value
                     .inner
-                    .resolve(&mut pgp_manager, &secret_source_env_vars)
+                    .resolve(&mut ssh_keys, &secret_source_env_vars)
                     .with_context(|| format!("Failed to resolve environment variable '{}'", key))?;
                 environment.insert(key.clone(), value)?;
             }
@@ -108,7 +108,7 @@ async fn main() -> Result<ExitCode> {
                     Zeroizing::new(
                         content
                             .inner
-                            .resolve_temporary_file(&mut pgp_manager, &secret_source_env_vars)
+                            .resolve_temporary_file(&mut ssh_keys, &secret_source_env_vars)
                             .with_context(|| format!("Failed to resolve temporary file '{}'", file_path))?,
                     ),
                 ));
@@ -141,7 +141,7 @@ async fn main() -> Result<ExitCode> {
                             sealed,
                             &generated_files,
                             &secret_source_env_vars,
-                            &mut pgp_manager,
+                            &mut ssh_keys,
                             force,
                             &mut poll_shutdown,
                         )?;
@@ -194,7 +194,7 @@ async fn main() -> Result<ExitCode> {
             .await;
 
             let restore_result = sealed_file_manager.restore_all();
-            pgp_manager.clear_cache();
+            ssh_keys.clear_cache();
 
             shutdown_handle.abort();
             let _ = shutdown_handle.await;
@@ -222,7 +222,7 @@ async fn main() -> Result<ExitCode> {
                 .with_context(|| format!("Profile '{}' not found in manifest", profile_name))?;
             crate::auth::ProfileGate::new(profile_name.as_str(), profile.auth.as_ref())
                 .enforce(crate::auth::ProfileOperation::Seal, password)?;
-            let pgp_manager = crate::pgp::PgpManager::default();
+            let ssh_keys = crate::ssh::SshKeyManager::default();
             let mut secret_source_env_vars: Vec<_> =
                 profile.secret_environment_variables().map(str::to_owned).collect();
             secret_source_env_vars.sort_unstable();
@@ -239,7 +239,7 @@ async fn main() -> Result<ExitCode> {
                             sealed,
                             configured_file,
                             plaintext,
-                            &pgp_manager,
+                            &ssh_keys,
                             &secret_source_env_vars,
                         )
                     },
@@ -255,7 +255,7 @@ async fn main() -> Result<ExitCode> {
                                 )
                             })?
                             .inner
-                            .seal(plaintext, &pgp_manager, &secret_source_env_vars)
+                            .seal(plaintext, &ssh_keys, &secret_source_env_vars)
                             .with_context(|| format!("Failed to seal environment variable '{}'", name))
                     },
                 }
@@ -271,7 +271,7 @@ async fn main() -> Result<ExitCode> {
                         .as_ref()
                         .with_context(|| format!("Profile '{}' has no sealed files", profile_name))?;
                     let manager = crate::sealed::SealedFileManager::new(manifest.source_directory()?)?;
-                    manager.seal_path(sealed, configured_file, &pointer, &pgp_manager, &secret_source_env_vars)?
+                    manager.seal_path(sealed, configured_file, &pointer, &ssh_keys, &secret_source_env_vars)?
                 },
                 | crate::args::SealInput::Direct(plaintext) => seal_value(plaintext.as_str())?,
                 | crate::args::SealInput::Stdin => {
@@ -312,7 +312,7 @@ async fn main() -> Result<ExitCode> {
             let stdout = std::io::stdout();
             let mut stdout = stdout.lock();
             writeln!(stdout, "Created example configuration file: {}", path.display())?;
-            writeln!(stdout, "Edit the file to add your own variables and PGP keys.")?;
+            writeln!(stdout, "Edit the file to add your own variables and SSH keys.")?;
             writeln!(
                 stdout,
                 "Note: Remove '_EXAMPLE' suffix from variable names before using them."
@@ -668,5 +668,39 @@ mod tests {
         executor.configure_env(&mut child)?;
         assert!(child.spawn()?.wait().await?.success());
         Ok(())
+    }
+
+    #[test]
+    fn environment_parses_exports_and_shell_escapes_values() -> Result<()> {
+        let mut environment = Environment::default();
+        environment.extend_from("# comment\nexport QUOTED='already quoted'\nPLAIN=value\n")?;
+        assert_eq!(environment.values.get("QUOTED").unwrap().as_str(), "'already quoted'");
+        assert_eq!(environment.values.get("PLAIN").unwrap().as_str(), "value");
+        assert_eq!(Environment::shell_escape("it's"), "'it'\\''s'");
+        assert_eq!(Environment::shell_escape("$(id)"), "'$(id)'");
+
+        let error = Environment::default().extend_from("MISSING").unwrap_err();
+        assert!(error.to_string().contains("missing '='"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn keep_patterns_must_be_valid_and_outcome_codes_are_stable() {
+        let command = args::ChildCommand::new("true".to_string(), Vec::new()).unwrap();
+        let environment = Environment::default();
+        let keep = Some(vec!["[".to_string()]);
+        let secrets = Vec::new();
+        let executor = CommandExecutor::new(&command, &environment, &keep, &secrets);
+        let mut child = tokio::process::Command::new("true");
+        assert!(executor
+            .configure_env(&mut child)
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid regex"));
+
+        assert_eq!(ExecutionOutcome::Printed.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(ExecutionOutcome::TimedOut.exit_code(), ExitCode::from(124));
+        assert_eq!(ExecutionOutcome::Interrupted(130).exit_code(), ExitCode::from(130));
+        assert_eq!(ExecutionOutcome::Interrupted(300).exit_code(), ExitCode::from(1));
     }
 }

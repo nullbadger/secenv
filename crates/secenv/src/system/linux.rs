@@ -95,7 +95,10 @@ impl SystemPam {
         let mut handle = std::ptr::null_mut();
         let started = unsafe { start(service.as_ptr(), user.as_ptr(), &conv, &mut handle) };
         if started != PAM_SUCCESS {
-            anyhow::bail!("Failed to start system authentication: {}", explain(&strerror, handle, started));
+            anyhow::bail!(
+                "Failed to start system authentication: {}",
+                explain(&strerror, handle, started)
+            );
         }
 
         let authenticated = unsafe { authenticate(handle, PAM_DISALLOW_NULL_AUTHTOK) };
@@ -232,9 +235,7 @@ impl Conversation {
                 .open("/dev/tty")
                 .map_err(|_| PAM_CONV_ERR)?;
             let mut line = String::new();
-            BufReader::new(tty)
-                .read_line(&mut line)
-                .map_err(|_| PAM_CONV_ERR)?;
+            BufReader::new(tty).read_line(&mut line).map_err(|_| PAM_CONV_ERR)?;
             line.trim_end_matches(['\n', '\r']).to_string()
         };
         let encoded = cstring(&value);
@@ -244,7 +245,9 @@ impl Conversation {
 }
 
 fn cstring(value: &str) -> Result<*mut c_char, c_int> {
-    CString::new(value).map(|value| value.into_raw()).map_err(|_| PAM_CONV_ERR)
+    CString::new(value)
+        .map(|value| value.into_raw())
+        .map_err(|_| PAM_CONV_ERR)
 }
 
 fn free_responses(responses: *mut PamResponse, count: usize) {

@@ -1,11 +1,11 @@
 # secenv
 
-Secure, profile-based environment variable management with HOCON configuration, PGP decryption, and optional GCP Secret Manager integration for retrieving PGP private keys.
+Secure, profile-based environment variable management with HOCON configuration, SSH-key encryption, and optional cloud secret-manager integration for retrieving SSH keys.
 
 ## Features
 
-- 🔐 **PGP decryption**: Decrypt PGP-encrypted values using a private key provided via file, literal, GPG keyring (by fingerprint), or GCP Secret Manager
-- ☁️ **GCP Secret Manager**: Fetch the PGP private key at runtime via `gcloud`
+- 🔐 **SSH-key encryption**: Encrypt to an `ssh-ed25519` or `ssh-rsa` public key and decrypt with the matching OpenSSH private key. Key material can come from a file, literal, environment variable, GCP Secret Manager, or AWS Secrets Manager
+- ☁️ **Cloud secret managers**: Fetch SSH keys or passphrases at runtime via `gcloud` or the AWS CLI
 - 🗂️ **Profiles**: Organize variables by profile (dev, staging, prod, …)
 - 🪪 **Profile gates**: Optionally require the current user's system biometrics or password, a dedicated profile password, or both before unlock and seal
 - 📄 **Temporary files**: Create temporary files with plain or encrypted content that are automatically cleaned up after command execution
@@ -34,12 +34,12 @@ version = "0.0.0"  # Must be semver and compatible with the CLI version
 
 profiles.default {
   # Optional: decrypt marked values in HOCON/JSON files while the command runs.
-  # Every file has its own PGP key or Argon2id passphrase from a configured source.
+  # Every file has its own SSH key or Argon2id passphrase from a configured source.
   sealed {
     # Replace these files in place, then restore their exact encrypted bytes.
     files {
       "./application.conf" {
-        secret.pgp.gcp.secret = "projects/123456789/secrets/application-pgp-key"
+        secret.ssh.gcp.secret = "projects/123456789/secrets/application-ssh-key"
       }
     }
 
@@ -48,7 +48,7 @@ profiles.default {
     templates {
       "./runtime-config.json" {
         source = "./runtime-config.json.sealed"
-        secret.argon2id_xchacha20_poly1305.gcp.secret = "projects/123456789/secrets/runtime-passphrase"
+        secret.argon2id.xchacha20.poly1305.gcp.secret = "projects/123456789/secrets/runtime-passphrase"
       }
     }
   }
@@ -59,10 +59,10 @@ profiles.default {
     # Plain file example
     # "./config.json".plain.literal = '{"key": "value"}'
     
-    # Secure file with PGP-encrypted content
+    # Secure file with SSH-encrypted content (an age file)
     # "./credentials.key".secure {
-    #   secret.pgp.gpg.fingerprint = "1E1BAC706C352094D490D5393F5167F1F3002043"
-    #   value.base64 = "<base64-encoded ASCII-armored PGP message>"
+    #   secret.ssh.file = "/path/to/id_ed25519"
+    #   value.base64 = "<base64-encoded age file>"
     # }
   }
 
@@ -77,30 +77,32 @@ profiles.default {
       APP_NAME.plain.literal = "myapp"
       # DB_HOST.plain.base64 = "bG9jYWxob3N0"  # "localhost"
 
-      # Secure PGP-decrypted value using a GPG key from local keyring by fingerprint
+      # Secure SSH-decrypted value. The ciphertext is an age file encrypted to
+      # the SSH public key. A private key can also seal, because its public half
+      # is used for encryption.
       SECRET_TOKEN.secure {
-        secret.pgp.gpg.fingerprint = "1E1BAC706C352094D490D5393F5167F1F3002043"
-        value.base64 = "<base64-encoded ASCII-armored PGP message>"
+        secret.ssh.file = "/path/to/id_ed25519"
+        value.base64 = "<base64-encoded age file>"
       }
 
-      # Secure PGP-decrypted value using a private key stored in GCP Secret Manager
-      # secret.pgp.gcp.secret must be a fully qualified resource:
+      # The same private key can be loaded from GCP Secret Manager.
+      # secret.ssh.gcp.secret must be a fully qualified resource:
       #   projects/<project>/secrets/<name>[/versions/<version>]
       # version defaults to "latest" if omitted.
       SERVICE_TOKEN.secure {
-        secret.pgp.gcp.secret = "projects/123456789/secrets/pgp-private-key"
-        # secret.pgp.gcp.version = "latest"  # optional
+        secret.ssh.gcp.secret = "projects/123456789/secrets/ssh-private-key"
+        # secret.ssh.gcp.version = "latest"  # optional
         value.literal = """
-        -----BEGIN PGP MESSAGE-----
+        -----BEGIN AGE ENCRYPTED FILE-----
         ...
-        -----END PGP MESSAGE-----
+        -----END AGE ENCRYPTED FILE-----
         """
       }
 
       # Sealed marker using the same algorithms and key sources as sealed files
       DATABASE_PASSWORD.sealed {
-        secret.argon2id_xchacha20_poly1305.gcp.secret = "projects/123456789/secrets/database-passphrase"
-        value = "ENC[ARGON2ID-XCHACHA20-POLY1305,<base64-versioned-payload>]"
+        secret.argon2id.xchacha20.poly1305.gcp.secret = "projects/123456789/secrets/database-passphrase"
+        value = "ENC[ARGON2ID.XCHACHA20.POLY1305,<base64-versioned-payload>]"
       }
     }
   }
@@ -112,8 +114,165 @@ Notes:
 - Relative file and sealed-template paths are resolved from the config file's directory.
 - Use `secenv init` to generate a JSON example file, or write your own in HOCON format.
 - The `version` field is validated against the CLI version. The config cannot be newer than the CLI, and major versions must match.
-- PGP private keys for ordinary secure variables and temporary files support `literal`, `file`, `env`, `gpg`, `gcp`, and `aws` sources under `secret.pgp`.
-- Sealed-file and inline profile-value PGP keys and Argon2id passphrases support the same `literal`, `file`, `env`, `gpg`, `gcp`, and `aws` source forms under the selected algorithm.
+- SSH keys for ordinary secure variables and temporary files support `literal`, `file`, `env`, `gcp`, `aws`, and `pkcs11` sources under `secret.ssh`. A PKCS#11 key stays on the token; the PIN is prompted for.
+- Sealed-file and inline profile-value SSH keys and Argon2id passphrases support the same `literal`, `file`, `env`, `gcp`, and `aws` source forms under the selected algorithm.
+
+### Example: seal and unlock with an SSH key
+
+Use a key that is only for secenv. A login key works, but a dedicated key keeps sealing separate from host login.
+
+```bash
+ssh-keygen -t ed25519 -f ./secenv_ed25519 -C "secenv"
+```
+
+`./secenv_ed25519.pub` can seal. `./secenv_ed25519` can seal and unlock. Do not commit the private key.
+
+`ssh-keygen` asks for a passphrase. Leave it empty for an unprotected key. A passphrase-protected OpenSSH private key can still seal, because the public half is in the clear. Unlock asks for the passphrase and reuses it for the rest of the process:
+
+```text
+Enter passphrase for SSH key SHA256:...:
+```
+
+The passphrase is not stored in the config, an environment variable, or the sealed value. It is discarded when secenv exits. A public key still cannot unlock.
+
+Passphrase-protected OpenSSH private keys are supported, including the `aes256-ctr` and bcrypt keys that current `ssh-keygen` writes. Other OpenSSH ciphers are decrypted directly. An older encrypted PEM key is not. That is `-----BEGIN RSA PRIVATE KEY-----` with `Proc-Type: 4,ENCRYPTED`, or `-----BEGIN ENCRYPTED PRIVATE KEY-----`. Rewrite it without changing the public key, so existing sealed values still open:
+
+```bash
+ssh-keygen -p -o -f ./secenv_ed25519
+```
+
+Enter the current passphrase, then the same passphrase again, or a new one.
+
+```hocon
+version = "0.0.0"
+
+profiles.local.env.vars.DATABASE_PASSWORD.sealed {
+  # Private key, so the same entry can seal and unlock.
+  secret.ssh.file = "./secenv_ed25519"
+  value = ""
+}
+```
+
+Seal the plaintext and paste the printed marker into `value`. Piping avoids putting the secret in shell history:
+
+```bash
+printf %s 'database-password' \
+  | secenv seal --profile local --env-var DATABASE_PASSWORD
+```
+
+`seal` prints one line. It is base64 of an age file encrypted to that key, for example:
+
+```text
+ENC[SSH,YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNzaC1lZDI1NTE5IENsejJ1QSBuNHBYOFdHSFhMakFFb0pXVGtkdXhuM2tEbytYN216MWRYNG5lTndvYW1NCkxlRkxNcjdOdVRuTHQ2K3JLb05YbjJLT2dpS1dMSkFNTldKeHhNUlVNNVkKLS0tIGRnZzBBa2NnSTlYMzBuT3YrM3VMcVpXV2N4ZVd4bG91S28yK1BKTm00QmsKOlCEqur+4ph+N6M1phu0IDQ1gYRVCen3H8NH+EpoNgZI0ZUo0AkHMsC5Fi4VclrcNg==]
+```
+
+That sample decrypts only with the key that created it. Generate your own. After the marker is in the config:
+
+```bash
+secenv unlock --profile local
+```
+
+```text
+export DATABASE_PASSWORD=database-password
+```
+
+A public key is enough when another person seals and you unlock. This line is only an example of the format:
+
+```hocon
+profiles.local.env.vars.DATABASE_PASSWORD.sealed {
+  secret.ssh.literal.literal = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHZGD0+ZL/RTWy+YO8KT3VjnW00at8LIqqi/J/quoQV3 secenv example"
+  value = "ENC[SSH,...]"
+}
+```
+
+Unlock still needs the matching private key. Point `secret.ssh.file` at it, or pass the key text without writing it into the config:
+
+```bash
+SECENV_SSH_KEY="$(cat ./secenv_ed25519)" secenv unlock --profile local
+```
+
+```hocon
+profiles.local.env.vars.DATABASE_PASSWORD.sealed {
+  secret.ssh.env = "SECENV_SSH_KEY"
+  value = "ENC[SSH,...]"
+}
+```
+
+`SECENV_SSH_KEY` is removed from the command secenv runs, unless the profile sets that name again in `env.vars`.
+
+The same marker works inside a HOCON or JSON document. This file starts with plaintext:
+
+```hocon
+database {
+  host = "localhost"
+  password = "plaintext"
+}
+```
+
+Configure it, seal the password, then run a command that reads the decrypted file:
+
+```hocon
+profiles.local.sealed.files {
+  "./application.conf" {
+    secret.ssh.file = "./secenv_ed25519"
+  }
+}
+```
+
+```bash
+secenv seal --profile local --for ./application.conf --path /database/password
+secenv unlock --profile local -- cat ./application.conf
+```
+
+`seal --path` rewrites that string to an `ENC[SSH,...]` marker, prints the marker, and saves the document as canonical JSON. `unlock` decrypts the file only while the command runs, then restores the ciphertext.
+
+For a `secure` value, store the age file itself instead of a marker. Armor from `age -a` can be pasted as a literal. A leading newline, as in a HOCON `"""` block, is ignored. Base64 of the binary age file is the other form:
+
+```bash
+printf %s 'service-token' | age -a -R ./secenv_ed25519.pub > service-token.age
+```
+
+```hocon
+profiles.local.env.vars.SERVICE_TOKEN.secure {
+  secret.ssh.file = "./secenv_ed25519"
+  value.literal = """
+-----BEGIN AGE ENCRYPTED FILE-----
+...
+-----END AGE ENCRYPTED FILE-----
+"""
+  # value.base64 = "<base64 of the binary age file>"
+}
+```
+
+`age -d -i ./secenv_ed25519` decrypts the same file. Only `ssh-ed25519` and `ssh-rsa` can encrypt. ECDSA and `sk-` keys are rejected.
+
+### Example: YubiKey or another PKCS#11 token
+
+FIDO keys such as `sk-ssh-ed25519` can sign an SSH login, but the token will not decrypt. Encryption needs an RSA key that stays on the token. On a YubiKey that is a PIV key in the key-management slot. `ykcs11` usually exposes that slot as id `03`. Find the id with `pkcs11-tool --module <library> -O` if the token uses another one.
+
+The PIN is typed at the prompt. It is not stored in the config, and a wrong PIN counts against the token's retry limit.
+
+```hocon
+profiles.production.env.vars.DATABASE_PASSWORD.sealed {
+  secret.ssh.pkcs11 {
+    # macOS Homebrew. Linux is often /usr/lib/libykcs11.so or the vendor module.
+    module = "/opt/homebrew/lib/libykcs11.dylib"
+    id = "03"
+    # serial = "12345678"  # set this when more than one token is plugged in
+  }
+  value = ""
+}
+```
+
+Seal while the token is inserted. secenv asks for the PIN, reads the public key from the token, and prints an `ENC[SSH,...]` marker. The private key never leaves the token.
+
+```bash
+printf %s 'database-password' \
+  | secenv seal --profile production --env-var DATABASE_PASSWORD
+secenv unlock --profile production
+```
+
+The same `secret.ssh.pkcs11` block works for a `secure` value or a sealed file. Other HSMs use their own PKCS#11 module path and key id.
 
 ### 2) Unlock variables and manage temporary files
 
@@ -210,7 +369,7 @@ The temporary files feature allows you to create files with sensitive content th
 ### How it works
 
 1. **Definition**: Files are defined in the `profiles.<profile>.files` section of the config
-2. **Content types**: Files can contain plain text or legacy PGP-encrypted `secure` content; inline `sealed` markers are reserved for profile environment variables
+2. **Content types**: Files can contain plain text or SSH-encrypted `secure` content; inline `sealed` markers are reserved for profile environment variables
 3. **Creation**: Before running a command (or printing env vars), all files are created with their decrypted content
 4. **Directory creation**: Parent directories are automatically created if they don't exist
 5. **Conflict handling**: If a file already exists, the operation fails unless `--force` is used
@@ -224,14 +383,14 @@ profiles.production {
   files {
     # Temporary kubeconfig for kubectl commands
     "./kubeconfig".secure {
-      secret.pgp.gcp.secret = "projects/myproject/secrets/pgp-key"
-      value.base64 = "<base64-encoded-pgp-message>"
+      secret.ssh.gcp.secret = "projects/myproject/secrets/ssh-key"
+      value.base64 = "<base64-encoded-age-file>"
     }
     
     # Temporary service account key
     "./service-account.json".secure {
-      secret.pgp.gpg.fingerprint = "1E1BAC706C352094D490D5393F5167F1F3002043"
-      value.base64 = "<base64-encoded-pgp-message>"
+      secret.ssh.file = "/path/to/id_ed25519"
+      value.base64 = "<base64-encoded-age-file>"
     }
   }
   
@@ -259,18 +418,18 @@ Use `sealed` for profile variables that should store only ciphertext in `secenv.
 ```hocon
 profiles.production.env.vars {
   API_TOKEN.sealed {
-    secret.pgp.gcp.secret = "projects/myproject/secrets/profile-pgp-key"
-    value = "ENC[PGP,<base64-encoded OpenPGP message>]"
+    secret.ssh.gcp.secret = "projects/myproject/secrets/profile-ssh-key"
+    value = "ENC[SSH,<base64-encoded age file>]"
   }
 
   DATABASE_PASSWORD.sealed {
-    secret.argon2id_xchacha20_poly1305.aws.secret = "my-app/profile-passphrase"
-    value = "ENC[ARGON2ID-XCHACHA20-POLY1305,<base64-versioned-payload>]"
+    secret.argon2id.xchacha20.poly1305.aws.secret = "my-app/profile-passphrase"
+    value = "ENC[ARGON2ID.XCHACHA20.POLY1305,<base64-versioned-payload>]"
   }
 }
 ```
 
-During `unlock`, each complete marker is decrypted and the plaintext becomes the variable's value. The configured algorithm must match the marker. Legacy `KEY.secure` values remain supported for raw PGP messages; use `KEY.sealed` for the shared marker format and Argon2id support.
+During `unlock`, each complete marker is decrypted and the plaintext becomes the variable's value. The configured algorithm must match the marker. `KEY.secure` values hold a raw age file encrypted to an SSH key; use `KEY.sealed` for the shared marker format and Argon2id support.
 
 Generate a marker for a configured profile variable and write it to stdout:
 
@@ -283,21 +442,21 @@ Paste the emitted marker into the variable's `value` field. Secenv does not rewr
 
 ### Sealed HOCON and JSON documents
 
-Profiles can decrypt individual string values inside existing HOCON or JSON documents. Each file or template selects PGP or Argon2id/XChaCha20-Poly1305 and loads its own key material from a literal, file, environment variable, GPG keyring, GCP Secret Manager, or AWS Secrets Manager. All required secrets are loaded and every document is decrypted and authenticated in zeroized in-memory buffers before any plaintext document is written.
+Profiles can decrypt individual string values inside existing HOCON or JSON documents. Each file or template selects SSH or Argon2id/XChaCha20-Poly1305 and loads its own key material from a literal, file, environment variable, GCP Secret Manager, or AWS Secrets Manager. All required secrets are loaded and every document is decrypted and authenticated in zeroized in-memory buffers before any plaintext document is written.
 
-Encrypted values use a single-line marker containing a base64-encoded OpenPGP message:
+SSH markers contain a base64-encoded [age](https://age-encryption.org) file encrypted to one `ssh-ed25519` or `ssh-rsa` public key. The same file decrypts with `age -d -i <private key>`. ECDSA and `sk-` security keys cannot encrypt.
 
 ```hocon
 database {
   host = "localhost"
-  password = "ENC[PGP,<base64-encoded OpenPGP message>]"
+  password = "ENC[SSH,<base64-encoded age file>]"
 }
 ```
 
 Password-based values use a versioned Argon2id/XChaCha20-Poly1305 payload:
 
 ```hocon
-database.password = "ENC[ARGON2ID-XCHACHA20-POLY1305,<base64-versioned-payload>]"
+database.password = "ENC[ARGON2ID.XCHACHA20.POLY1305,<base64-versioned-payload>]"
 ```
 
 The same marker works in JSON:
@@ -306,7 +465,7 @@ The same marker works in JSON:
 {
   "database": {
     "host": "localhost",
-    "password": "ENC[PGP,<base64-encoded OpenPGP message>]"
+    "password": "ENC[SSH,<base64-encoded age file>]"
   }
 }
 ```
@@ -318,13 +477,13 @@ profiles.production.sealed {
   # Decrypted atomically in place before the command and restored afterward.
   files {
     "./application.conf" {
-      secret.pgp.gcp.secret = "projects/myproject/secrets/application-pgp-key"
-      # secret.pgp.gcp.version = "latest"  # optional
+      secret.ssh.gcp.secret = "projects/myproject/secrets/application-ssh-key"
+      # secret.ssh.gcp.version = "latest"  # optional
     }
     "./settings.json" {
-      secret.argon2id_xchacha20_poly1305.aws.secret = "my-app/settings-passphrase"
-      # secret.argon2id_xchacha20_poly1305.aws.version = "AWSCURRENT"  # optional
-      # secret.argon2id_xchacha20_poly1305.aws.region = "us-east-1"    # optional
+      secret.argon2id.xchacha20.poly1305.aws.secret = "my-app/settings-passphrase"
+      # secret.argon2id.xchacha20.poly1305.aws.version = "AWSCURRENT"  # optional
+      # secret.argon2id.xchacha20.poly1305.aws.region = "us-east-1"    # optional
     }
   }
 
@@ -332,11 +491,11 @@ profiles.production.sealed {
   templates {
     "./generated/runtime.conf" {
       source = "./templates/runtime.conf.sealed"
-      secret.pgp.env = "SECENV_RUNTIME_PGP_KEY"
+      secret.ssh.env = "SECENV_RUNTIME_SSH_KEY"
     }
     "./generated/credentials.json" {
       source = "./templates/credentials.json.sealed"
-      secret.argon2id_xchacha20_poly1305.env = "SECENV_CREDENTIALS_PASSPHRASE"
+      secret.argon2id.xchacha20.poly1305.env = "SECENV_CREDENTIALS_PASSPHRASE"
     }
   }
 }
@@ -344,30 +503,27 @@ profiles.production.sealed {
 
 ### Generating sealed values
 
-`secenv seal` selects a configured in-place path, template output path, or profile environment variable and uses that entry's configured algorithm. PGP entries encrypt with the public portion of the configured certificate. Argon2id/XChaCha20-Poly1305 entries derive an encryption key from the configured passphrase.
+`secenv seal` selects a configured in-place path, template output path, or profile environment variable and uses that entry's configured algorithm. SSH entries encrypt to the public half of the configured key. Argon2id/XChaCha20-Poly1305 entries derive an encryption key from the configured passphrase.
 
-For an `env` source, the configured value is the environment variable name, not the secret itself. PGP sealing needs a public certificate and unlocking needs the corresponding private key; an environment variable containing the private certificate can serve both operations. Password values and multiline PGP key material are read verbatim without trimming. Missing or non-Unicode variables are rejected before plaintext files are written.
+For an `env` source, the configured value is the environment variable name, not the secret itself. SSH sealing accepts a public key or a private key; unlocking requires the matching OpenSSH private key. A private key can serve both operations. Password values and multiline SSH key material are read verbatim without trimming. Missing or non-Unicode variables are rejected before plaintext files are written. A passphrase-protected OpenSSH private key is prompted for once per process. Do not put that passphrase in the config.
 
 All sealed algorithms use the same source forms:
 
 ```hocon
 # Inline UTF-8 or base64-encoded key material/password
-secret.pgp.literal.literal = "<key material>"
-secret.argon2id_xchacha20_poly1305.literal.base64 = "<base64 password>"
+secret.ssh.literal.literal = "ssh-ed25519 AAAA... comment"
+secret.argon2id.xchacha20.poly1305.literal.base64 = "<base64 password>"
 
 # File contents or a named environment variable
-secret.pgp.file = "/path/to/private.key"
-secret.argon2id_xchacha20_poly1305.env = "SECENV_SEALED_PASSWORD"
-
-# Private key exported from the local GPG keyring
-secret.pgp.gpg.fingerprint = "1E1BAC706C352094D490D5393F5167F1F3002043"
+secret.ssh.file = "/path/to/id_ed25519"
+secret.argon2id.xchacha20.poly1305.env = "SECENV_SEALED_PASSWORD"
 
 # Cloud secret managers
-secret.pgp.gcp.secret = "projects/myproject/secrets/pgp-key"
-secret.argon2id_xchacha20_poly1305.aws.secret = "my-app/passphrase"
+secret.ssh.gcp.secret = "projects/myproject/secrets/ssh-key"
+secret.argon2id.xchacha20.poly1305.aws.secret = "my-app/passphrase"
 ```
 
-`gpg` resolves to the exported private-key text and is primarily useful with the PGP algorithm. Other source forms return their exact string value and can be used with either algorithm.
+Source forms return their exact string value and can be used with either algorithm. An SSH public key line can only seal. An OpenSSH private key can seal and unlock.
 
 Pass plaintext directly and write only the sealed marker to stdout:
 
@@ -418,7 +574,7 @@ Behavior and constraints:
 
 - A marker must occupy the complete string value. Decrypted values are emitted as strings.
 - A marker's algorithm must match its file or profile variable's configured secret type; mixed algorithms within one file are rejected.
-- `argon2id_xchacha20_poly1305` uses Argon2id with 19 MiB memory, 2 iterations, and 1 lane to derive a 256-bit key. Its versioned payload contains a random 16-byte salt, random 24-byte nonce, and authenticated XChaCha20-Poly1305 ciphertext. Use a high-entropy passphrase.
+- `argon2id.xchacha20.poly1305` uses Argon2id with 19 MiB memory, 2 iterations, and 1 lane to derive a 256-bit key. Its versioned payload contains a random 16-byte salt, random 24-byte nonce, and authenticated XChaCha20-Poly1305 ciphertext. Use a high-entropy passphrase.
 - Environment variables used as any secret source are removed from provider helper processes and child commands run by `secenv unlock`. Defining the same name explicitly in `profiles.<profile>.env.vars` reintroduces it only for the final child. The original value remains in secenv's parent process environment.
 - Inside managed HOCON/JSON documents, unmarked strings and all numbers, booleans, arrays, objects, and null values are preserved. A profile variable configured with `sealed` must contain one complete marker.
 - Documents are parsed strictly as HOCON and materialized as canonical JSON, which is valid HOCON. System-environment substitutions such as `${HOME}` are disabled; normal substitutions within the document still resolve.
@@ -443,13 +599,15 @@ profiles = {
     sealed = {                     # optional inline HOCON/JSON decryption
       files = {                    # optional in-place files
         <path> = {
-          secret = { pgp|argon2id_xchacha20_poly1305 = { literal|file|env|gpg|gcp|aws = ... } }
+          secret = { ssh|argon2id.xchacha20.poly1305 = { literal|file|env|gcp|aws = ... } }
+          # ssh may also use pkcs11 = { module, id, label, serial, slot }
         }
       },
       templates = {                # optional temporary outputs
         <output> = {
           source = <source>,
-          secret = { pgp|argon2id_xchacha20_poly1305 = { literal|file|env|gpg|gcp|aws = ... } }
+          secret = { ssh|argon2id.xchacha20.poly1305 = { literal|file|env|gcp|aws = ... } }
+          # ssh may also use pkcs11 = { module, id, label, serial, slot }
         }
       }
     },
@@ -477,15 +635,14 @@ profiles.<profile>.files {
   "/path/to/file".plain.literal = "file content"
   "/path/to/file".plain.base64 = "<base64-encoded content>"
   
-  # Secure file content (PGP-decrypted)
+  # Secure file content (SSH-decrypted age file)
   "/path/to/secure.key".secure {
-    # Use any of the same PGP secret sources as environment variables
-    secret.pgp.file = "/path/to/private.key"
-    # or secret.pgp.literal, secret.pgp.env, secret.pgp.gpg.fingerprint,
-    # secret.pgp.gcp, or secret.pgp.aws
+    # Use any of the same SSH secret sources as environment variables
+    secret.ssh.file = "/path/to/id_ed25519"
+    # or secret.ssh.literal, secret.ssh.env, secret.ssh.gcp, or secret.ssh.aws
     
-    value.literal = "-----BEGIN PGP MESSAGE-----..."
-    # or value.base64 = "<base64-encoded-ASCII-armored-message>"
+    value.literal = "-----BEGIN AGE ENCRYPTED FILE-----..."
+    # or value.base64 = "<base64-encoded age file>"
   }
 }
 ```
@@ -499,41 +656,39 @@ profiles.<profile>.env.vars {                          # optional
   KEY.plain.literal = "value"
   KEY.plain.base64  = "<base64-encoded string>"
 
-  # Secure values (PGP-decrypted)
+  # Secure values (SSH-decrypted age file)
   KEY.secure {
-    # One of the following PGP private key sources:
+    # One of the following SSH key sources:
     # Inline (EncodedValue): choose one encoding
-    # secret.pgp.literal.literal = """
-    # -----BEGIN PGP PRIVATE KEY BLOCK-----
+    # secret.ssh.literal.literal = """
+    # -----BEGIN OPENSSH PRIVATE KEY-----
     # ...
-    # -----END PGP PRIVATE KEY BLOCK-----
+    # -----END OPENSSH PRIVATE KEY-----
     # """
     # or
-    # secret.pgp.literal.base64 = "<base64-encoded ASCII-armored private key>"
+    # secret.ssh.literal.base64 = "<base64-encoded OpenSSH private key>"
     # OR
-    # secret.pgp.file = "/path/to/private.key"
+    # secret.ssh.file = "/path/to/id_ed25519"
     # OR
-    # secret.pgp.env = "SECENV_PGP_KEY"
+    # secret.ssh.env = "SECENV_SSH_KEY"
     # OR
-    # secret.pgp.gpg.fingerprint = "<fingerprint>"
+    # secret.ssh.gcp.secret = "projects/<project>/secrets/<name>"
+    # secret.ssh.gcp.version = "latest"  # optional
     # OR
-    # secret.pgp.gcp.secret = "projects/<project>/secrets/<name>"
-    # secret.pgp.gcp.version = "latest"  # optional
-    # OR
-    # secret.pgp.aws.secret = "<secret-name-or-arn>"
-    # secret.pgp.aws.version = "AWSCURRENT"  # optional
-    # secret.pgp.aws.region = "us-east-1"    # optional
+    # secret.ssh.aws.secret = "<secret-name-or-arn>"
+    # secret.ssh.aws.version = "AWSCURRENT"  # optional
+    # secret.ssh.aws.region = "us-east-1"    # optional
 
-    # Encrypted value to decrypt (ASCII-armored PGP message)
-    value.literal = "-----BEGIN PGP MESSAGE-----..."
+    # Encrypted value to decrypt (age armor, or base64 of an age file)
+    value.literal = "-----BEGIN AGE ENCRYPTED FILE-----..."
     # or
-    # value.base64 = "<base64-encoded-ASCII-armored-message>"
+    # value.base64 = "<base64-encoded age file>"
   }
 
-  # Shared sealed-marker format: PGP or Argon2id, with any supported secret source
+  # Shared sealed-marker format: SSH or Argon2id, with any supported secret source
   DATABASE_PASSWORD.sealed {
-    secret.argon2id_xchacha20_poly1305.gcp.secret = "projects/<project>/secrets/<passphrase>"
-    value = "ENC[ARGON2ID-XCHACHA20-POLY1305,<base64-versioned-payload>]"
+    secret.argon2id.xchacha20.poly1305.gcp.secret = "projects/<project>/secrets/<passphrase>"
+    value = "ENC[ARGON2ID.XCHACHA20.POLY1305,<base64-versioned-payload>]"
   }
 }
 ```
@@ -541,12 +696,12 @@ profiles.<profile>.env.vars {                          # optional
 ### Providers
 
 - **plain**: Inline string value via `literal` or `base64`
-- **secure**: Decrypts a PGP message using a provided PGP private key (`secret.pgp.*`)
-- **sealed**: Decrypts a complete PGP or Argon2id `ENC[...]` marker using any supported secret source
+- **secure**: Decrypts an age file using a provided SSH private key (`secret.ssh.*`)
+- **sealed**: Decrypts a complete SSH or Argon2id `ENC[...]` marker using any supported secret source
 
 Important:
 - Direct profile values can be loaded from `file`, `gcs`, or `aws`; inline plain values use `literal` or `base64`.
-- Decryption via GPG keyring requires a `fingerprint`, and secenv verifies that GPG used that key.
+- SSH encryption supports `ssh-ed25519` and `ssh-rsa` only. A public key can seal; unlocking requires the matching OpenSSH private key.
 
 ## CLI reference
 
@@ -575,12 +730,12 @@ Behavior:
 - Temporary files defined in `profiles.<profile>.files` are created before command execution:
   - Parent directories are automatically created if they don't exist
   - If a file already exists, the command fails unless `--force` is specified
-  - Files support both plain and secure (PGP-encrypted) content
+  - Files support both plain and secure (SSH-encrypted) content
   - Created files are removed; pre-existing files overwritten with `--force` are restored
 - Sealed in-place files and template outputs exist in decrypted form only while `unlock` is active and are restored or removed before it exits.
 
 ### seal
-Encrypt a value using the PGP key or Argon2id passphrase configured for a sealed document or profile environment variable.
+Encrypt a value using the SSH key or Argon2id passphrase configured for a sealed document or profile environment variable.
 
 ```bash
 secenv seal --for <configured-path> [VALUE] [OPTIONS]
@@ -645,8 +800,8 @@ Notes:
 - "Failed to parse HOCON config": Validate HOCON syntax and file path.
 - "File '<path>' already exists": A temporary file conflicts with an existing file. Use `--force` to replace it temporarily and restore it afterward.
 - GCP access errors: Check `gcloud` authentication, project, permissions, and secret name.
-- PGP decryption errors: Ensure the private key is valid ASCII‑armored and corresponds to the message.
-- Sealed value errors: Ensure each marker uses `ENC[PGP,<base64>]` or `ENC[ARGON2ID-XCHACHA20-POLY1305,<base64>]` and matches its file or profile-variable configuration.
+- SSH decryption errors: Ensure the private key is an OpenSSH `ssh-ed25519` or `ssh-rsa` key and corresponds to the age file. A passphrase-protected key prompts once; the passphrase is not stored in the config. Encrypted PEM keys are not supported. Convert one with `ssh-keygen -p -o -f <key>`.
+- Sealed value errors: Ensure each marker uses `ENC[SSH,<base64>]` or `ENC[ARGON2ID.XCHACHA20.POLY1305,<base64>]` and matches its file or profile-variable configuration.
 - System authentication errors: `auth.system` requires an interactive prompt for the current user. It cannot be skipped with a piped password. On macOS, enter that user's password in the system dialog when Touch ID is unavailable. On Linux, the `sudo` PAM stack must be installed and `/dev/tty` must be available.
 - Profile password errors: Generate the verifier with `secenv auth password` and quote it in HOCON. Pass the same password with `--password` or at the prompt. A password passed to a profile that does not set `auth.password` is rejected.
 - File cleanup errors: Cleanup failures are reported as command failures and retried when the file manager is dropped.
@@ -656,8 +811,6 @@ Notes:
 ```
 cargo run -- unlock -- env
 ```
-
-The password for all private keys for testing is `test`.
 
 ## Contributing
 

@@ -12,8 +12,8 @@ use {
             SealedSecretWrapper,
             SealedTemplate,
         },
-        password_cipher::PasswordCipher,
-        pgp::PgpManager,
+        password::cipher::Cipher,
+        ssh::SshKeyManager,
     },
     anyhow::{
         Context,
@@ -48,27 +48,27 @@ use {
     },
 };
 
-const PGP_MARKER_PREFIX: &str = "ENC[PGP,";
-const ARGON2ID_XCHACHA20_POLY1305_MARKER_PREFIX: &str = "ENC[ARGON2ID-XCHACHA20-POLY1305,";
+const SSH_MARKER_PREFIX: &str = "ENC[SSH,";
+const ARGON2ID_MARKER_PREFIX: &str = "ENC[ARGON2ID.XCHACHA20.POLY1305,";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SealedAlgorithm {
-    Pgp,
-    Argon2idXchacha20Poly1305,
+    Ssh,
+    Argon2id,
 }
 
 impl SealedAlgorithm {
     fn marker_prefix(self) -> &'static str {
         match self {
-            | Self::Pgp => PGP_MARKER_PREFIX,
-            | Self::Argon2idXchacha20Poly1305 => ARGON2ID_XCHACHA20_POLY1305_MARKER_PREFIX,
+            | Self::Ssh => SSH_MARKER_PREFIX,
+            | Self::Argon2id => ARGON2ID_MARKER_PREFIX,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            | Self::Pgp => "PGP",
-            | Self::Argon2idXchacha20Poly1305 => "ARGON2ID-XCHACHA20-POLY1305",
+            | Self::Ssh => "SSH",
+            | Self::Argon2id => "ARGON2ID.XCHACHA20.POLY1305",
         }
     }
 }
@@ -208,16 +208,34 @@ struct SelectedFile<'a> {
 pub(crate) struct ResolvedSealedSecret {
     algorithm: SealedAlgorithm,
     value: Zeroizing<String>,
+    pkcs11: Option<crate::manifest::Pkcs11Key>,
 }
 
 impl ResolvedSealedSecret {
+    pub(crate) fn pkcs11(&self) -> Option<&crate::manifest::Pkcs11Key> {
+        self.pkcs11.as_ref()
+    }
+
+    pub(crate) fn material(&self) -> &str {
+        self.value.as_str()
+    }
+
     pub(crate) fn load(secret: &SealedSecretWrapper, removed_env_vars: &[String]) -> Result<Self> {
         let (algorithm, allocation) = match &secret.inner {
-            | SealedSecret::Pgp(allocation) => (SealedAlgorithm::Pgp, &allocation.inner),
-            | SealedSecret::Argon2idXchacha20Poly1305(allocation) => {
-                (SealedAlgorithm::Argon2idXchacha20Poly1305, &allocation.inner)
-            },
+            | SealedSecret::Ssh(_) => (SealedAlgorithm::Ssh, &secret.inner.allocation().inner),
+            | SealedSecret::Argon2id(_) => (SealedAlgorithm::Argon2id, &secret.inner.allocation().inner),
         };
+        if let crate::manifest::SecretAllocation::Pkcs11(key) = allocation {
+            if algorithm != SealedAlgorithm::Ssh {
+                anyhow::bail!("A PKCS#11 token key can only encrypt SSH values, not an Argon2id passphrase");
+            }
+            key.validate()?;
+            return Ok(Self {
+                algorithm,
+                value: Zeroizing::new(String::new()),
+                pkcs11: Some(key.clone()),
+            });
+        }
         Ok(Self {
             algorithm,
             value: Zeroizing::new(
@@ -225,17 +243,18 @@ impl ResolvedSealedSecret {
                     .resolve(removed_env_vars)
                     .context("Failed to load sealed encryption secret")?,
             ),
+            pkcs11: None,
         })
     }
 
-    pub(crate) fn seal_marker(&self, plaintext: &str, pgp_manager: &PgpManager) -> Result<String> {
+    pub(crate) fn seal_marker(&self, plaintext: &str, ssh_keys: &SshKeyManager) -> Result<String> {
         let ciphertext = match self.algorithm {
-            | SealedAlgorithm::Pgp => {
-                pgp_manager
-                    .encrypt(self.value.as_str(), plaintext)
-                    .context("Failed to encrypt sealed value with PGP")?
+            | SealedAlgorithm::Ssh => {
+                ssh_keys
+                    .encrypt_resolved(self, plaintext)
+                    .context("Failed to encrypt sealed value with SSH key")?
             },
-            | SealedAlgorithm::Argon2idXchacha20Poly1305 => PasswordCipher::encrypt(self.value.as_str(), plaintext)?,
+            | SealedAlgorithm::Argon2id => Cipher::encrypt(self.value.as_str(), plaintext)?,
         };
         Ok(format!(
             "{}{}]",
@@ -244,18 +263,18 @@ impl ResolvedSealedSecret {
         ))
     }
 
-    pub(crate) fn open_marker(&self, marker: &str, pgp_manager: &mut PgpManager) -> Result<String> {
+    pub(crate) fn open_marker(&self, marker: &str, ssh_keys: &mut SshKeyManager) -> Result<String> {
         let ciphertext = SealedDocument::decode_marker_for(marker, self.algorithm)
             .context("Invalid sealed value")?
             .context("Value must be a complete ENC[<algorithm>,<base64>] marker")?;
-        self.decrypt_payload(&ciphertext, pgp_manager)
+        self.decrypt_payload(&ciphertext, ssh_keys)
             .context("Failed to decrypt sealed value")
     }
 
-    fn decrypt_payload(&self, ciphertext: &[u8], pgp_manager: &mut PgpManager) -> Result<String> {
+    fn decrypt_payload(&self, ciphertext: &[u8], ssh_keys: &mut SshKeyManager) -> Result<String> {
         match self.algorithm {
-            | SealedAlgorithm::Pgp => pgp_manager.decrypt_bytes(self.value.as_str(), ciphertext),
-            | SealedAlgorithm::Argon2idXchacha20Poly1305 => PasswordCipher::decrypt(self.value.as_str(), ciphertext),
+            | SealedAlgorithm::Ssh => ssh_keys.decrypt_resolved(self, ciphertext),
+            | SealedAlgorithm::Argon2id => Cipher::decrypt(self.value.as_str(), ciphertext),
         }
     }
 }
@@ -299,7 +318,7 @@ impl SealedFileManager {
         config: &SealedFiles,
         generated_files: &[String],
         removed_env_vars: &[String],
-        pgp_manager: &mut PgpManager,
+        ssh_keys: &mut SshKeyManager,
         force: bool,
         mut cancelled: C,
     ) -> Result<()>
@@ -331,7 +350,7 @@ impl SealedFileManager {
                 let loaded_secret = loaded_secrets
                     .next()
                     .context("Missing preloaded encryption secret for sealed file")?;
-                SealedDocument::decrypt(document, loaded_secret, pgp_manager)
+                SealedDocument::decrypt(document, loaded_secret, ssh_keys)
             },
             &mut cancelled,
         )
@@ -404,13 +423,13 @@ impl SealedFileManager {
         config: &SealedFiles,
         configured_file: &str,
         plaintext: &str,
-        pgp_manager: &PgpManager,
+        ssh_keys: &SshKeyManager,
         removed_env_vars: &[String],
     ) -> Result<String> {
         self.prepare(&config.files, &config.templates, &[], true)
             .context("Invalid sealed file configuration")?;
         let selected = Self::select_file(config, configured_file)?;
-        ResolvedSealedSecret::load(selected.secret, removed_env_vars)?.seal_marker(plaintext, pgp_manager)
+        ResolvedSealedSecret::load(selected.secret, removed_env_vars)?.seal_marker(plaintext, ssh_keys)
     }
 
     pub(crate) fn seal_path(
@@ -418,7 +437,7 @@ impl SealedFileManager {
         config: &SealedFiles,
         configured_file: &str,
         json_pointer: &str,
-        pgp_manager: &PgpManager,
+        ssh_keys: &SshKeyManager,
         removed_env_vars: &[String],
     ) -> Result<String> {
         self.prepare(&config.files, &config.templates, &[], true)
@@ -431,7 +450,7 @@ impl SealedFileManager {
             .with_context(|| format!("Sealed source '{}' is not valid UTF-8", source_path.display()))?;
         let secret = ResolvedSealedSecret::load(selected.secret, removed_env_vars)?;
         let (rendered, marker) = SealedDocument::seal_path_with(document, json_pointer, |plaintext| {
-            secret.seal_marker(plaintext, pgp_manager)
+            secret.seal_marker(plaintext, ssh_keys)
         })?;
         let rendered = Zeroizing::new(rendered);
         let write_result = FileStorage::write_atomic(
@@ -838,9 +857,9 @@ impl Drop for SensitiveValue {
 }
 
 impl SealedDocument {
-    fn decrypt(document: &str, secret: &ResolvedSealedSecret, pgp_manager: &mut PgpManager) -> Result<String> {
+    fn decrypt(document: &str, secret: &ResolvedSealedSecret, ssh_keys: &mut SshKeyManager) -> Result<String> {
         Self::decrypt_with(document, secret.algorithm, |_marker_algorithm, ciphertext| {
-            secret.decrypt_payload(ciphertext, pgp_manager)
+            secret.decrypt_payload(ciphertext, ssh_keys)
         })
     }
 
@@ -992,12 +1011,12 @@ impl SealedDocument {
             return Ok(None);
         }
 
-        let (algorithm, encoded) = if let Some(encoded) = value.strip_prefix(PGP_MARKER_PREFIX) {
-            (SealedAlgorithm::Pgp, encoded)
-        } else if let Some(encoded) = value.strip_prefix(ARGON2ID_XCHACHA20_POLY1305_MARKER_PREFIX) {
-            (SealedAlgorithm::Argon2idXchacha20Poly1305, encoded)
+        let (algorithm, encoded) = if let Some(encoded) = value.strip_prefix(SSH_MARKER_PREFIX) {
+            (SealedAlgorithm::Ssh, encoded)
+        } else if let Some(encoded) = value.strip_prefix(ARGON2ID_MARKER_PREFIX) {
+            (SealedAlgorithm::Argon2id, encoded)
         } else {
-            anyhow::bail!("Expected ENC[PGP,<base64>] or ENC[ARGON2ID-XCHACHA20-POLY1305,<base64>] marker");
+            anyhow::bail!("Expected ENC[SSH,<base64>] or ENC[ARGON2ID.XCHACHA20.POLY1305,<base64>] marker");
         };
         let encoded = encoded
             .strip_suffix(']')
@@ -1141,20 +1160,21 @@ mod tests {
     use {
         super::*,
         crate::manifest::{
+            EncodedValue,
+            SealedSecret,
             SecretAllocation,
             SecretAllocationWrapper,
         },
-        sequoia_openpgp::{
-            cert::prelude::CertBuilder,
-            serialize::SerializeInto,
+        std::{
+            fs,
+            os::unix::fs::PermissionsExt,
         },
-        std::fs,
     };
 
     fn marker(value: &str) -> String {
         format!(
             "{}{}]",
-            PGP_MARKER_PREFIX,
+            SSH_MARKER_PREFIX,
             base64::engine::general_purpose::STANDARD.encode(value)
         )
     }
@@ -1162,13 +1182,13 @@ mod tests {
     fn password_marker(value: &str, passphrase: &str) -> Result<String> {
         Ok(format!(
             "{}{}]",
-            ARGON2ID_XCHACHA20_POLY1305_MARKER_PREFIX,
-            base64::engine::general_purpose::STANDARD.encode(PasswordCipher::encrypt(passphrase, value)?)
+            ARGON2ID_MARKER_PREFIX,
+            base64::engine::general_purpose::STANDARD.encode(Cipher::encrypt(passphrase, value)?)
         ))
     }
 
     fn fake_decrypt(document: &str) -> Result<String> {
-        SealedDocument::decrypt_with(document, SealedAlgorithm::Pgp, |_algorithm, ciphertext| {
+        SealedDocument::decrypt_with(document, SealedAlgorithm::Ssh, |_algorithm, ciphertext| {
             let ciphertext = std::str::from_utf8(ciphertext)?;
             Ok(format!("decrypted:{}", ciphertext))
         })
@@ -1180,7 +1200,7 @@ mod tests {
 
     fn remote_secret(name: &str) -> SealedSecretWrapper {
         SealedSecretWrapper {
-            inner: SealedSecret::Pgp(SecretAllocationWrapper {
+            inner: SealedSecret::Ssh(SecretAllocationWrapper {
                 inner: SecretAllocation::Gcp {
                     secret: format!("projects/example/secrets/{}", name),
                     version: None,
@@ -1191,11 +1211,9 @@ mod tests {
 
     fn remote_password_secret(name: &str) -> SealedSecretWrapper {
         SealedSecretWrapper {
-            inner: SealedSecret::Argon2idXchacha20Poly1305(SecretAllocationWrapper {
-                inner: SecretAllocation::Gcp {
-                    secret: format!("projects/example/secrets/{}", name),
-                    version: None,
-                },
+            inner: SealedSecret::password(SecretAllocation::Gcp {
+                secret: format!("projects/example/secrets/{}", name),
+                version: None,
             }),
         }
     }
@@ -1269,54 +1287,50 @@ mod tests {
     }
 
     #[test]
-    fn decrypts_argon2id_xchacha20_poly1305_values() -> Result<()> {
+    fn decrypts_password_values() -> Result<()> {
         let passphrase = "correct horse battery staple";
         let document = serde_json::json!({
             "token": password_marker("password-encrypted", passphrase)?,
         })
         .to_string();
-        let mut pgp_manager = PgpManager::default();
+        let mut ssh_keys = SshKeyManager::default();
         let secret = ResolvedSealedSecret {
-            algorithm: SealedAlgorithm::Argon2idXchacha20Poly1305,
+            algorithm: SealedAlgorithm::Argon2id,
             value: Zeroizing::new(passphrase.to_string()),
+            pkcs11: None,
         };
 
-        let rendered = SealedDocument::decrypt(&document, &secret, &mut pgp_manager)?;
+        let rendered = SealedDocument::decrypt(&document, &secret, &mut ssh_keys)?;
         let value: Value = serde_json::from_str(&rendered)?;
         assert_eq!(value["token"], "password-encrypted");
 
-        let pgp_secret = ResolvedSealedSecret {
-            algorithm: SealedAlgorithm::Pgp,
-            value: Zeroizing::new("not-a-pgp-key".to_string()),
+        let ssh_secret = ResolvedSealedSecret {
+            algorithm: SealedAlgorithm::Ssh,
+            value: Zeroizing::new("not-an-ssh-key".to_string()),
+            pkcs11: None,
         };
-        let mismatch = SealedDocument::decrypt(&document, &pgp_secret, &mut pgp_manager);
-        assert!(format!("{:#}", mismatch.unwrap_err()).contains("configured for PGP"));
+        let mismatch = SealedDocument::decrypt(&document, &ssh_secret, &mut ssh_keys);
+        assert!(format!("{:#}", mismatch.unwrap_err()).contains("configured for SSH"));
         Ok(())
     }
 
     #[test]
-    fn resolved_secret_round_trips_pgp_markers() -> Result<()> {
-        let (cert, _) = CertBuilder::new()
-            .add_userid("secenv marker test")
-            .add_storage_encryption_subkey()
-            .generate()?;
-        let public_cert = String::from_utf8(cert.armored().to_vec()?)?;
-        let private_key = String::from_utf8(cert.as_tsk().armored().to_vec()?)?;
+    fn resolved_secret_round_trips_ssh_markers() -> Result<()> {
+        let (public_key, private_key) = crate::ssh::generate_ed25519();
         let encrypting_secret = ResolvedSealedSecret {
-            algorithm: SealedAlgorithm::Pgp,
-            value: Zeroizing::new(public_cert),
+            algorithm: SealedAlgorithm::Ssh,
+            value: Zeroizing::new(public_key),
+            pkcs11: None,
         };
         let decrypting_secret = ResolvedSealedSecret {
-            algorithm: SealedAlgorithm::Pgp,
+            algorithm: SealedAlgorithm::Ssh,
             value: Zeroizing::new(private_key),
+            pkcs11: None,
         };
-        let mut pgp_manager = PgpManager::default();
+        let mut ssh_keys = SshKeyManager::default();
 
-        let marker = encrypting_secret.seal_marker("profile-value", &pgp_manager)?;
-        assert_eq!(
-            decrypting_secret.open_marker(&marker, &mut pgp_manager)?,
-            "profile-value"
-        );
+        let marker = encrypting_secret.seal_marker("profile-value", &ssh_keys)?;
+        assert_eq!(decrypting_secret.open_marker(&marker, &mut ssh_keys)?, "profile-value");
         Ok(())
     }
 
@@ -1326,9 +1340,9 @@ mod tests {
         assert!(no_marker.to_string().contains("contains no supported"));
 
         let malformed = fake_decrypt(r#"key = "ENC[other,value]""#).unwrap_err();
-        assert!(format!("{:#}", malformed).contains("Expected ENC[PGP,<base64>]"));
+        assert!(format!("{:#}", malformed).contains("Expected ENC[SSH,<base64>]"));
 
-        let invalid_base64 = fake_decrypt(r#"key = "ENC[PGP,not-base64!]""#).unwrap_err();
+        let invalid_base64 = fake_decrypt(r#"key = "ENC[SSH,not-base64!]""#).unwrap_err();
         assert!(format!("{:#}", invalid_base64).contains("Encrypted payload is not valid base64"));
 
         let trailing_garbage = fake_decrypt(&format!(r#"{{ key = "{}" }} !!!"#, marker("secret"))).unwrap_err();
@@ -1357,10 +1371,10 @@ mod tests {
 
         let (rendered, new_marker) = SealedDocument::seal_path_with(&document, "/database/password", |plaintext| {
             assert_eq!(plaintext, "plaintext");
-            Ok("ENC[PGP,new-marker]".to_string())
+            Ok("ENC[SSH,new-marker]".to_string())
         })?;
         let value: Value = serde_json::from_str(&rendered)?;
-        assert_eq!(new_marker, "ENC[PGP,new-marker]");
+        assert_eq!(new_marker, "ENC[SSH,new-marker]");
         assert_eq!(value["database"]["password"], new_marker);
         assert_eq!(value["database"]["existing"], existing_marker);
         Ok(())
@@ -1386,7 +1400,7 @@ mod tests {
         assert!(format!("{:#}", substitution.unwrap_err()).contains("does not support HOCON substitutions"));
 
         let json_literal = SealedDocument::seal_path_with(r#"{"value":"${literal}"}"#, "/value", |_| {
-            Ok("ENC[PGP,new-marker]".to_string())
+            Ok("ENC[SSH,new-marker]".to_string())
         });
         assert!(json_literal.is_ok());
     }
@@ -1540,9 +1554,9 @@ mod tests {
             templates: sealed_templates(&[(&output, &source)]),
         };
         let manager = SealedFileManager::new(directory.path().to_path_buf())?;
-        let pgp_manager = PgpManager::default();
+        let ssh_keys = SshKeyManager::default();
         let error = manager
-            .seal_value(&config, &source.display().to_string(), "plaintext", &pgp_manager, &[])
+            .seal_value(&config, &source.display().to_string(), "plaintext", &ssh_keys, &[])
             .unwrap_err();
         assert!(format!("{:#}", error).contains("also configured as an output"));
         Ok(())
@@ -1594,8 +1608,8 @@ mod tests {
         let prepared = manager.prepare(&files, &HashMap::new(), &[], false)?;
         let mut keys = Vec::new();
         manager.apply(&prepared, |secret, document| {
-            let SealedSecret::Pgp(allocation) = &secret.inner else {
-                panic!("test key is not PGP");
+            let SealedSecret::Ssh(allocation) = &secret.inner else {
+                panic!("test key is not SSH");
             };
             let SecretAllocation::Gcp { secret, .. } = &allocation.inner else {
                 panic!("test key is not a GCP allocation");
@@ -1613,12 +1627,12 @@ mod tests {
     #[test]
     fn files_can_select_different_encryption_algorithms() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let pgp_file = directory.path().join("pgp.conf");
+        let ssh_file = directory.path().join("ssh.conf");
         let password_file = directory.path().join("password.conf");
-        fs::write(&pgp_file, format!(r#"secret = "{}""#, marker("pgp")))?;
+        fs::write(&ssh_file, format!(r#"secret = "{}""#, marker("ssh")))?;
         fs::write(&password_file, format!(r#"secret = "{}""#, marker("password")))?;
 
-        let mut files = sealed_files(&[&pgp_file]);
+        let mut files = sealed_files(&[&ssh_file]);
         files.insert(password_file.display().to_string(), SealedFile {
             secret: remote_password_secret("password-key"),
         });
@@ -1629,14 +1643,14 @@ mod tests {
             .iter()
             .map(|file| {
                 match file.secret.inner {
-                    | SealedSecret::Pgp(_) => SealedAlgorithm::Pgp,
-                    | SealedSecret::Argon2idXchacha20Poly1305(_) => SealedAlgorithm::Argon2idXchacha20Poly1305,
+                    | SealedSecret::Ssh(_) => SealedAlgorithm::Ssh,
+                    | SealedSecret::Argon2id(_) => SealedAlgorithm::Argon2id,
                 }
             })
             .collect();
 
-        assert!(algorithms.contains(&SealedAlgorithm::Pgp));
-        assert!(algorithms.contains(&SealedAlgorithm::Argon2idXchacha20Poly1305));
+        assert!(algorithms.contains(&SealedAlgorithm::Ssh));
+        assert!(algorithms.contains(&SealedAlgorithm::Argon2id));
         Ok(())
     }
 
@@ -1727,6 +1741,125 @@ mod tests {
             .is_err());
         assert_eq!(fs::read_to_string(&in_place)?, original);
         assert!(!generated.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_paths_that_escape_symlinks_and_non_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let project = directory.path().join("project");
+        fs::create_dir(&project)?;
+        let manager = SealedFileManager::new(project.clone())?;
+
+        let outside = directory.path().join("outside.json");
+        fs::write(&outside, "{}\n")?;
+        let mut escaped = HashMap::new();
+        escaped.insert(outside.display().to_string(), SealedFile {
+            secret: remote_secret("outside"),
+        });
+        let Err(error) = manager.prepare(&escaped, &HashMap::new(), &[], true) else {
+            panic!("path outside the project was accepted");
+        };
+        assert!(error.to_string().contains("escapes"), "{error}");
+
+        let real = project.join("real.json");
+        fs::write(&real, "{}\n")?;
+        let link = project.join("link.json");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let mut linked = HashMap::new();
+        linked.insert("./link.json".to_string(), SealedFile {
+            secret: remote_secret("link"),
+        });
+        let Err(error) = manager.prepare(&linked, &HashMap::new(), &[], true) else {
+            panic!("symbolic link was accepted");
+        };
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+
+        let folder = project.join("folder.json");
+        fs::create_dir(&folder)?;
+        let mut directory_path = HashMap::new();
+        directory_path.insert("./folder.json".to_string(), SealedFile {
+            secret: remote_secret("folder"),
+        });
+        let Err(error) = manager.prepare(&directory_path, &HashMap::new(), &[], true) else {
+            panic!("directory was accepted as a sealed file");
+        };
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_invalid_bytes_do_not_replace_the_sealed_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("application.json");
+        let original = serde_json::json!({ "token": marker("value") }).to_string();
+        fs::write(&source, &original)?;
+        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let mut files = sealed_files(&[&source]);
+        files.get_mut(&source.display().to_string()).unwrap().secret = SealedSecretWrapper {
+            inner: SealedSecret::password(SecretAllocation::Literal(EncodedValue::Literal(
+                "local-passphrase".to_string(),
+            ))),
+        };
+        let mut ssh_keys = SshKeyManager::default();
+        let error = manager
+            .unseal(
+                &SealedFiles {
+                    files: files.clone(),
+                    templates: HashMap::new(),
+                },
+                &[],
+                &[],
+                &mut ssh_keys,
+                true,
+                || true,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Interrupted"), "{error}");
+        assert_eq!(fs::read_to_string(&source)?, original);
+
+        fs::write(&source, [0xff, 0xfe, 0xfd])?;
+        let error = manager
+            .unseal(
+                &SealedFiles {
+                    files,
+                    templates: HashMap::new(),
+                },
+                &[],
+                &[],
+                &mut ssh_keys,
+                true,
+                || false,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not valid UTF-8"), "{error:#}");
+        assert_eq!(fs::read(&source)?, [0xff, 0xfe, 0xfd]);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_output_is_private_and_conflicts_with_a_sealed_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("application.json");
+        fs::write(&source, serde_json::json!({ "token": marker("value") }).to_string())?;
+        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let files = sealed_files(&[&source]);
+        let sealed = SealedFiles {
+            files,
+            templates: HashMap::new(),
+        };
+        let error = manager
+            .validate_profile(Some(&sealed), &[source.display().to_string()], true)
+            .unwrap_err();
+        assert!(error.to_string().contains("conflicts"), "{error}");
+
+        let output = directory.path().join("secret.txt");
+        manager.write_generated(output.to_str().unwrap(), "hidden", false)?;
+        let mode = fs::metadata(&output)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        manager.restore_all()?;
+        assert!(!output.exists());
         Ok(())
     }
 

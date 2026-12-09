@@ -38,13 +38,11 @@ base64 = "0.22"
 tempfile = "3.21"
 regex = "1.11"
 semver = "1.0"
-sequoia-openpgp = { version = "=2.1.0", default-features = false, features = [
-    "compression",
-    "crypto-openssl",
-] }
-# Feature-unifies with Sequoia's OpenSSL backend so installs build the crypto
-# provider from vendored source instead of requiring system nettle/OpenSSL.
-openssl-sys = { version = "0.9", features = ["vendored"] }
+age = { version = "0.13", features = ["ssh", "armor"] }
+age-core = "0.13"
+cryptoki = "0.12"
+sha2 = "0.10"
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "encryption"] }
 zeroize = "1.8"
 argon2 = { version = "0.5", features = ["password-hash", "zeroize"] }
 objc2 = { version = "0.6.3", default-features = false, features = ["std"] }

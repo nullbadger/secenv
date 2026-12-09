@@ -266,44 +266,8 @@ impl SystemCheck {
     fn authenticate(profile_name: &str, operation: ProfileOperation) -> Result<()> {
         // Platform modules own the prompt. This stays before the first await so the
         // macOS dialog runs on the process main thread.
-        system::authenticate(&localized_reason(profile_name, operation))
+        crate::system::authenticate(&localized_reason(profile_name, operation))
             .with_context(|| format!("Profile '{profile_name}' requires system authentication"))
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod system {
-    use anyhow::Result;
-
-    pub(super) fn authenticate(reason: &str) -> Result<()> {
-        crate::system_macos::authenticate(reason)
-    }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-mod system {
-    use anyhow::Result;
-
-    pub(super) fn authenticate(reason: &str) -> Result<()> {
-        crate::system_linux::authenticate(reason)
-    }
-}
-
-#[cfg(all(target_os = "linux", target_env = "musl"))]
-mod system {
-    use anyhow::Result;
-
-    pub(super) fn authenticate(_reason: &str) -> Result<()> {
-        anyhow::bail!("System authentication is not available in musl builds; use a glibc build");
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-mod system {
-    use anyhow::Result;
-
-    pub(super) fn authenticate(_reason: &str) -> Result<()> {
-        anyhow::bail!("System authentication is only available on macOS and Linux");
     }
 }
 
@@ -383,6 +347,33 @@ mod tests {
             localized_reason(&"x".repeat(65), ProfileOperation::Unlock),
             "unlock a secenv profile"
         );
+        assert_eq!(localized_reason("", ProfileOperation::Seal), "seal a secenv profile");
+    }
+
+    #[test]
+    fn verifier_debug_and_plaintext_limits_do_not_leak_or_accept_weak_input() -> Result<()> {
+        let verifier = ProfilePasswordVerifier::generate("correct horse")?;
+        let rendered = format!("{verifier:?}");
+        assert_eq!(rendered, "ProfilePasswordVerifier(<redacted>)");
+        assert!(!rendered.contains("correct horse"));
+        assert!(!rendered.contains("$argon2"));
+
+        assert!(ProfilePasswordVerifier::generate("").is_err());
+        assert!(ProfilePasswordVerifier::generate(&"x".repeat(MAX_PASSWORD_LEN + 1)).is_err());
+        assert!(!passwords_match("short", "longer"));
+        assert!(passwords_match("same", "same"));
+
+        let with_keyid = verifier.as_str().replacen("$m=", "$keyid=aa,m=", 1);
+        assert!(ProfilePasswordVerifier::try_from(with_keyid)
+            .unwrap_err()
+            .to_string()
+            .contains("keyid"));
+        let wrong_algorithm = verifier.as_str().replacen("$argon2id$", "$argon2i$", 1);
+        assert!(ProfilePasswordVerifier::try_from(wrong_algorithm)
+            .unwrap_err()
+            .to_string()
+            .contains("Argon2id"));
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

@@ -145,6 +145,33 @@ mod tests {
             .into_bytes();
         encoded.push(b'\n');
         assert_eq!(GcpSecretManager::decode_payload(&mut encoded)?, "secret with newline\n");
+
+        let embedded = GcpSecretSpec {
+            secret: "projects/project/secrets/name/versions/7".to_string(),
+            version: Some("8".to_string()),
+        };
+        let (_, _, version) = embedded.parse_fqn()?;
+        assert!(embedded
+            .effective_version(version)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicts"));
+
+        let negative = GcpSecretSpec {
+            secret: "projects/project/secrets/name".to_string(),
+            version: Some("-1".to_string()),
+        };
+        assert!(negative.effective_version(None).is_err());
+
+        let mut invalid_base64 = b"!!!!".to_vec();
+        assert!(GcpSecretManager::decode_payload(&mut invalid_base64).is_err());
+        let mut binary = base64::engine::general_purpose::URL_SAFE
+            .encode([0xff, 0xfe])
+            .into_bytes();
+        assert!(GcpSecretManager::decode_payload(&mut binary)
+            .unwrap_err()
+            .to_string()
+            .contains("UTF-8"));
         Ok(())
     }
 }

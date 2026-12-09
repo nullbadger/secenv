@@ -79,3 +79,43 @@ impl AwsSecretManager {
             .context("AWS secret does not contain SecretString")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_stage_and_version_id_are_different_arguments() {
+        let stage = AwsSecretSpec {
+            secret: "name".to_string(),
+            version: Some("AWSCURRENT".to_string()),
+            region: Some("eu-west-1".to_string()),
+        };
+        let mut command = Command::new("aws");
+        stage.apply_version_arg(&mut command);
+        command.arg("--region").arg(stage.region.as_deref().unwrap());
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(arguments, vec![
+            "--version-stage",
+            "AWSCURRENT",
+            "--region",
+            "eu-west-1"
+        ]);
+
+        let identifier = AwsSecretSpec {
+            secret: "name".to_string(),
+            version: Some("01234567-89ab-cdef-0123-456789abcdef".to_string()),
+            region: None,
+        };
+        let mut command = Command::new("aws");
+        identifier.apply_version_arg(&mut command);
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(arguments, vec!["--version-id", "01234567-89ab-cdef-0123-456789abcdef"]);
+    }
+}
