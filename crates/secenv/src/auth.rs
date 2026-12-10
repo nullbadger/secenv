@@ -6,25 +6,12 @@
 //! not stored.
 
 use {
-    anyhow::{
-        Context,
-        Result,
-    },
+    anyhow::{Context, Result},
     argon2::{
-        password_hash::{
-            rand_core::OsRng,
-            PasswordHash,
-            PasswordHasher,
-            PasswordVerifier,
-            SaltString,
-        },
-        Argon2,
-        ARGON2ID_IDENT,
+        password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+        Argon2, ARGON2ID_IDENT,
     },
-    serde::{
-        Deserialize,
-        Serialize,
-    },
+    serde::{Deserialize, Serialize},
     std::fmt,
     zeroize::Zeroizing,
 };
@@ -107,7 +94,7 @@ impl ProfilePasswordVerifier {
     }
 
     pub(crate) fn generate(password: &str) -> Result<Self> {
-        validate_plaintext(password)?;
+        Self::validate_plaintext(password)?;
         let salt = SaltString::generate(&mut OsRng);
         let encoded = Argon2::default()
             .hash_password(password.as_bytes(), &salt)
@@ -119,16 +106,16 @@ impl ProfilePasswordVerifier {
     /// Prompt twice on the terminal and print nothing. The caller writes the
     /// verifier.
     pub(crate) fn prompt_new() -> Result<Self> {
-        let password = prompt("Enter a new profile password: ")?;
-        let confirmation = prompt("Confirm profile password: ")?;
-        if !passwords_match(password.as_str(), confirmation.as_str()) {
+        let password = Self::prompt("Enter a new profile password: ")?;
+        let confirmation = Self::prompt("Confirm profile password: ")?;
+        if !Self::passwords_match(password.as_str(), confirmation.as_str()) {
             anyhow::bail!("Passwords do not match");
         }
         Self::generate(password.as_str())
     }
 
     pub(crate) fn verify(&self, password: &str) -> Result<()> {
-        validate_plaintext(password)?;
+        Self::validate_plaintext(password)?;
         let parsed = self.validate_encoded()?;
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
@@ -175,6 +162,34 @@ impl ProfilePasswordVerifier {
         }
         Ok(parsed)
     }
+
+    fn prompt(prompt_text: &str) -> Result<Zeroizing<String>> {
+        let password = rpassword::prompt_password(prompt_text)
+            .context("Failed to read the profile password. Pass --password when no terminal is available")?;
+        let password = Zeroizing::new(password);
+        Self::validate_plaintext(password.as_str())?;
+        Ok(password)
+    }
+
+    fn validate_plaintext(password: &str) -> Result<()> {
+        if password.is_empty() {
+            anyhow::bail!("Profile password must not be empty");
+        }
+        if password.len() > MAX_PASSWORD_LEN {
+            anyhow::bail!("Profile password must be at most {MAX_PASSWORD_LEN} bytes");
+        }
+        Ok(())
+    }
+
+    fn passwords_match(left: &str, right: &str) -> bool {
+        let left = left.as_bytes();
+        let right = right.as_bytes();
+        let mut mismatch = left.len() ^ right.len();
+        for (left_byte, right_byte) in left.iter().zip(right.iter()) {
+            mismatch |= usize::from(left_byte ^ right_byte);
+        }
+        mismatch == 0
+    }
 }
 
 pub(crate) struct ProfileGate<'a> {
@@ -206,7 +221,9 @@ impl<'a> ProfileGate<'a> {
         if let Some(verifier) = self.auth.and_then(|auth| auth.password.as_ref()) {
             let password = match supplied_password {
                 | Some(password) => password,
-                | None => prompt(&format!("Enter password for profile '{}': ", self.profile_name))?,
+                | None => {
+                    ProfilePasswordVerifier::prompt(&format!("Enter password for profile '{}': ", self.profile_name))?
+                },
             };
             verifier
                 .verify(password.as_str())
@@ -216,57 +233,29 @@ impl<'a> ProfileGate<'a> {
     }
 }
 
-fn prompt(prompt_text: &str) -> Result<Zeroizing<String>> {
-    let password = rpassword::prompt_password(prompt_text)
-        .context("Failed to read the profile password. Pass --password when no terminal is available")?;
-    let password = Zeroizing::new(password);
-    validate_plaintext(password.as_str())?;
-    Ok(password)
-}
-
-fn validate_plaintext(password: &str) -> Result<()> {
-    if password.is_empty() {
-        anyhow::bail!("Profile password must not be empty");
-    }
-    if password.len() > MAX_PASSWORD_LEN {
-        anyhow::bail!("Profile password must be at most {MAX_PASSWORD_LEN} bytes");
-    }
-    Ok(())
-}
-
-fn passwords_match(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let mut mismatch = left.len() ^ right.len();
-    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
-        mismatch |= usize::from(left_byte ^ right_byte);
-    }
-    mismatch == 0
-}
-
-/// Reason shown by macOS as "<app> is trying to <reason>". Control characters
-/// are omitted so a profile name cannot spoof the system dialog.
-pub(crate) fn localized_reason(profile_name: &str, operation: ProfileOperation) -> String {
-    if is_dialog_safe(profile_name) {
-        format!("{} profile {profile_name}", operation.verb())
-    } else {
-        format!("{} a secenv profile", operation.verb())
-    }
-}
-
-fn is_dialog_safe(profile_name: &str) -> bool {
-    !profile_name.is_empty()
-        && profile_name.len() <= 64
-        && profile_name.chars().all(|character| !character.is_control())
-}
-
 struct SystemCheck;
 
 impl SystemCheck {
+    /// Reason shown by macOS as "<app> is trying to <reason>". Control characters
+    /// are omitted so a profile name cannot spoof the system dialog.
+    fn localized_reason(profile_name: &str, operation: ProfileOperation) -> String {
+        if Self::is_dialog_safe(profile_name) {
+            format!("{} profile {profile_name}", operation.verb())
+        } else {
+            format!("{} a secenv profile", operation.verb())
+        }
+    }
+
+    fn is_dialog_safe(profile_name: &str) -> bool {
+        !profile_name.is_empty()
+            && profile_name.len() <= 64
+            && profile_name.chars().all(|character| !character.is_control())
+    }
+
     fn authenticate(profile_name: &str, operation: ProfileOperation) -> Result<()> {
         // Platform modules own the prompt. This stays before the first await so the
         // macOS dialog runs on the process main thread.
-        crate::system::authenticate(&localized_reason(profile_name, operation))
+        crate::system::SystemAuth::authenticate(&Self::localized_reason(profile_name, operation))
             .with_context(|| format!("Profile '{profile_name}' requires system authentication"))
     }
 }
@@ -275,11 +264,7 @@ impl SystemCheck {
 mod tests {
     use {
         super::*,
-        argon2::{
-            Algorithm,
-            Params,
-            Version,
-        },
+        argon2::{Algorithm, Params, Version},
     };
 
     #[test]
@@ -336,18 +321,21 @@ mod tests {
     #[test]
     fn localized_reason_drops_control_characters() {
         assert_eq!(
-            localized_reason("production", ProfileOperation::Unlock),
+            SystemCheck::localized_reason("production", ProfileOperation::Unlock),
             "unlock profile production"
         );
         assert_eq!(
-            localized_reason("prod\nuction", ProfileOperation::Seal),
+            SystemCheck::localized_reason("prod\nuction", ProfileOperation::Seal),
             "seal a secenv profile"
         );
         assert_eq!(
-            localized_reason(&"x".repeat(65), ProfileOperation::Unlock),
+            SystemCheck::localized_reason(&"x".repeat(65), ProfileOperation::Unlock),
             "unlock a secenv profile"
         );
-        assert_eq!(localized_reason("", ProfileOperation::Seal), "seal a secenv profile");
+        assert_eq!(
+            SystemCheck::localized_reason("", ProfileOperation::Seal),
+            "seal a secenv profile"
+        );
     }
 
     #[test]
@@ -360,8 +348,8 @@ mod tests {
 
         assert!(ProfilePasswordVerifier::generate("").is_err());
         assert!(ProfilePasswordVerifier::generate(&"x".repeat(MAX_PASSWORD_LEN + 1)).is_err());
-        assert!(!passwords_match("short", "longer"));
-        assert!(passwords_match("same", "same"));
+        assert!(!ProfilePasswordVerifier::passwords_match("short", "longer"));
+        assert!(ProfilePasswordVerifier::passwords_match("same", "same"));
 
         let with_keyid = verifier.as_str().replacen("$m=", "$keyid=aa,m=", 1);
         assert!(ProfilePasswordVerifier::try_from(with_keyid)

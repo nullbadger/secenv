@@ -8,31 +8,14 @@
 
 use {
     age::secrecy::SecretString,
-    anyhow::{
-        Context,
-        Result,
-    },
-    ssh_key::{
-        Algorithm,
-        HashAlg,
-        PrivateKey,
-        PublicKey,
-    },
+    anyhow::{Context, Result},
+    ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey},
     std::{
         collections::HashMap,
-        io::{
-            Read,
-            Write,
-        },
-        sync::{
-            Arc,
-            Mutex,
-        },
+        io::{Read, Write},
+        sync::{Arc, Mutex},
     },
-    zeroize::{
-        Zeroize,
-        Zeroizing,
-    },
+    zeroize::{Zeroize, Zeroizing},
 };
 
 pub(crate) struct SshKeyManager {
@@ -83,20 +66,22 @@ impl SshKeyManager {
         &mut self,
         allocation: &crate::manifest::SecretAllocation,
         ciphertext: &[u8],
-        removed_env_vars: &[String],
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+        base_dir: &std::path::Path,
     ) -> Result<String> {
         if let crate::manifest::SecretAllocation::Pkcs11(spec) = allocation {
             spec.validate()?;
             let tokens = crate::pkcs11::Pkcs11Session::new(Arc::clone(&self.passphrases));
             return tokens.decrypt(spec, ciphertext);
         }
-        let key_material = Zeroizing::new(allocation.resolve(removed_env_vars)?);
+        let key_material = Zeroizing::new(allocation.resolve(sources, environment, base_dir)?);
         self.decrypt(key_material.as_str(), ciphertext)
     }
 
     pub(crate) fn encrypt(&self, key_material: &str, plaintext: &str) -> Result<Vec<u8>> {
-        let recipient_line = public_key_line(key_material).context("Failed to read SSH public key")?;
-        let recipient = recipient_from_openssh(&recipient_line)?;
+        let recipient_line = Self::public_key_line(key_material).context("Failed to read SSH public key")?;
+        let recipient = Self::recipient_from_openssh(&recipient_line)?;
         let encryptor = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
             .context("Failed to initialize SSH encryptor")?;
         let mut ciphertext = Vec::new();
@@ -115,15 +100,15 @@ impl SshKeyManager {
     }
 
     fn decrypt_material(&mut self, key_material: &str, ciphertext: &[u8], allow_unlock: bool) -> Result<String> {
-        if !is_private_key(key_material) {
+        if !Self::is_private_key(key_material) {
             anyhow::bail!("SSH decryption requires an OpenSSH private key");
         }
 
-        let fingerprint = key_fingerprint(key_material);
+        let fingerprint = Self::key_fingerprint(key_material);
         let parsed = match age::ssh::Identity::from_buffer(std::io::Cursor::new(key_material.as_bytes()), None) {
             | Ok(parsed) => parsed,
             | Err(error) => {
-                if is_encrypted_pem(key_material) {
+                if Self::is_encrypted_pem(key_material) {
                     return self.unlock_then_decrypt(key_material, &fingerprint, ciphertext, allow_unlock, None);
                 }
                 return Err(error)
@@ -151,15 +136,13 @@ impl SshKeyManager {
             | age::ssh::UnsupportedKey::EncryptedPem => {
                 self.unlock_then_decrypt(key_material, fingerprint, ciphertext, allow_unlock, None)
             },
-            | age::ssh::UnsupportedKey::EncryptedSsh(cipher) => {
-                self.unlock_then_decrypt(
-                    key_material,
-                    fingerprint,
-                    ciphertext,
-                    allow_unlock,
-                    Some(cipher.as_str()),
-                )
-            },
+            | age::ssh::UnsupportedKey::EncryptedSsh(cipher) => self.unlock_then_decrypt(
+                key_material,
+                fingerprint,
+                ciphertext,
+                allow_unlock,
+                Some(cipher.as_str()),
+            ),
             | age::ssh::UnsupportedKey::Hardware(key_type) => {
                 anyhow::bail!(
                     "SSH key type {key_type} is a FIDO security key. It can sign but cannot decrypt. Store an RSA key \
@@ -181,9 +164,9 @@ impl SshKeyManager {
         cipher: Option<&str>,
     ) -> Result<String> {
         if allow_unlock {
-            match unlock_openssh(&self.passphrases, key_material, fingerprint) {
+            match Self::unlock_openssh(&self.passphrases, key_material, fingerprint) {
                 | Ok(unlocked) => return self.decrypt_material(unlocked.as_str(), ciphertext, false),
-                | Err(error) if surface_unlock_error(&error) => return Err(error),
+                | Err(error) if Self::surface_unlock_error(&error) => return Err(error),
                 | Err(_) => {},
             }
         }
@@ -274,11 +257,11 @@ impl SshKeyManager {
     }
 
     fn finish_with_ssh_key(&mut self, key_material: &str, fingerprint: &str, ciphertext: &[u8]) -> Result<String> {
-        match unlock_openssh(&self.passphrases, key_material, fingerprint) {
+        match Self::unlock_openssh(&self.passphrases, key_material, fingerprint) {
             | Ok(unlocked) => self.decrypt_material(unlocked.as_str(), ciphertext, false),
             | Err(unlock_error) if unlock_error.to_string() == PASSPHRASE_REJECTED => Err(unlock_error),
             | Err(_) => {
-                forget_passphrase(&self.passphrases, fingerprint);
+                Self::forget_passphrase(&self.passphrases, fingerprint);
                 anyhow::bail!("{PASSPHRASE_REJECTED}");
             },
         }
@@ -299,126 +282,141 @@ const ENCRYPTED_PEM_ERROR: &str = "Encrypted PEM private keys are not supported.
                                    sealed values still open. The passphrase is prompted for and is not stored in the \
                                    config.";
 
-fn is_private_key(material: &str) -> bool {
-    material.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-        || material.contains("-----BEGIN PRIVATE KEY-----")
-        || material.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
-        || material.contains("-----BEGIN RSA PRIVATE KEY-----")
-        || material.contains("-----BEGIN EC PRIVATE KEY-----")
-}
-
-fn is_encrypted_pem(material: &str) -> bool {
-    material.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
-        || (material.contains("Proc-Type: 4,ENCRYPTED")
-            && (material.contains("-----BEGIN RSA PRIVATE KEY-----")
-                || material.contains("-----BEGIN EC PRIVATE KEY-----")
-                || material.contains("-----BEGIN PRIVATE KEY-----")))
-}
-
-fn key_fingerprint(material: &str) -> String {
-    public_key_line(material)
-        .ok()
-        .and_then(|line| PublicKey::from_openssh(&line).ok())
-        .map(|key| key.fingerprint(HashAlg::Sha256).to_string())
-        .unwrap_or_else(|| "private key".to_string())
-}
-
-fn passphrase_for(
-    passphrases: &Mutex<HashMap<String, Zeroizing<String>>>,
-    fingerprint: &str,
-) -> Result<Zeroizing<String>> {
-    let mut passphrases = passphrases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(passphrase) = passphrases.get(fingerprint) {
-        return Ok(passphrase.clone());
+impl SshKeyManager {
+    fn is_private_key(material: &str) -> bool {
+        material.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
+            || material.contains("-----BEGIN PRIVATE KEY-----")
+            || material.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+            || material.contains("-----BEGIN RSA PRIVATE KEY-----")
+            || material.contains("-----BEGIN EC PRIVATE KEY-----")
     }
-    let entered = rpassword::prompt_password(format!("Enter passphrase for SSH key {fingerprint}: "))
-        .context("Failed to read SSH key passphrase. A terminal is required.")?;
-    if entered.is_empty() {
-        anyhow::bail!("SSH key passphrase must not be empty");
+
+    fn is_encrypted_pem(material: &str) -> bool {
+        material.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+            || (material.contains("Proc-Type: 4,ENCRYPTED")
+                && (material.contains("-----BEGIN RSA PRIVATE KEY-----")
+                    || material.contains("-----BEGIN EC PRIVATE KEY-----")
+                    || material.contains("-----BEGIN PRIVATE KEY-----")))
     }
-    let passphrase = Zeroizing::new(entered);
-    passphrases.insert(fingerprint.to_string(), passphrase.clone());
-    Ok(passphrase)
-}
 
-fn surface_unlock_error(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
-    message == PASSPHRASE_REJECTED || message.contains("terminal is required") || message.contains("must not be empty")
-}
+    fn key_fingerprint(material: &str) -> String {
+        Self::public_key_line(material)
+            .ok()
+            .and_then(|line| PublicKey::from_openssh(&line).ok())
+            .map(|key| key.fingerprint(HashAlg::Sha256).to_string())
+            .unwrap_or_else(|| "private key".to_string())
+    }
 
-fn forget_passphrase(passphrases: &Mutex<HashMap<String, Zeroizing<String>>>, fingerprint: &str) {
-    passphrases
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(fingerprint);
-}
+    fn passphrase_for(
+        passphrases: &Mutex<HashMap<String, Zeroizing<String>>>,
+        fingerprint: &str,
+    ) -> Result<Zeroizing<String>> {
+        let mut passphrases = passphrases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(passphrase) = passphrases.get(fingerprint) {
+            return Ok(passphrase.clone());
+        }
+        let entered = rpassword::prompt_password(format!("Enter passphrase for SSH key {fingerprint}: "))
+            .context("Failed to read SSH key passphrase. A terminal is required.")?;
+        if entered.is_empty() {
+            anyhow::bail!("SSH key passphrase must not be empty");
+        }
+        let passphrase = Zeroizing::new(entered);
+        passphrases.insert(fingerprint.to_string(), passphrase.clone());
+        Ok(passphrase)
+    }
 
-fn unlock_openssh(
-    passphrases: &Mutex<HashMap<String, Zeroizing<String>>>,
-    key_material: &str,
-    fingerprint: &str,
-) -> Result<Zeroizing<String>> {
-    let key = PrivateKey::from_openssh(key_material.as_bytes()).context("Failed to parse OpenSSH private key")?;
-    if !key.is_encrypted() {
-        return key
+    fn surface_unlock_error(error: &anyhow::Error) -> bool {
+        let message = error.to_string();
+        message == PASSPHRASE_REJECTED
+            || message.contains("terminal is required")
+            || message.contains("must not be empty")
+    }
+
+    fn forget_passphrase(passphrases: &Mutex<HashMap<String, Zeroizing<String>>>, fingerprint: &str) {
+        passphrases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(fingerprint);
+    }
+
+    fn unlock_openssh(
+        passphrases: &Mutex<HashMap<String, Zeroizing<String>>>,
+        key_material: &str,
+        fingerprint: &str,
+    ) -> Result<Zeroizing<String>> {
+        let key = PrivateKey::from_openssh(key_material.as_bytes()).context("Failed to parse OpenSSH private key")?;
+        if !key.is_encrypted() {
+            return key
+                .to_openssh(ssh_key::LineEnding::LF)
+                .context("Failed to encode SSH private key");
+        }
+        let passphrase = Self::passphrase_for(passphrases, fingerprint)?;
+        let unlocked = match key.decrypt(passphrase.as_bytes()) {
+            | Ok(unlocked) => unlocked,
+            | Err(_) => {
+                Self::forget_passphrase(passphrases, fingerprint);
+                anyhow::bail!("{PASSPHRASE_REJECTED}");
+            },
+        };
+        unlocked
             .to_openssh(ssh_key::LineEnding::LF)
-            .context("Failed to encode SSH private key");
-    }
-    let passphrase = passphrase_for(passphrases, fingerprint)?;
-    let unlocked = match key.decrypt(passphrase.as_bytes()) {
-        | Ok(unlocked) => unlocked,
-        | Err(_) => {
-            forget_passphrase(passphrases, fingerprint);
-            anyhow::bail!("{PASSPHRASE_REJECTED}");
-        },
-    };
-    unlocked
-        .to_openssh(ssh_key::LineEnding::LF)
-        .context("Failed to encode SSH private key")
-}
-
-fn public_key_line(material: &str) -> Result<String> {
-    if is_private_key(material) {
-        let key = PrivateKey::from_openssh(material.as_bytes()).context("Failed to parse SSH private key")?;
-        return openssh_public_line(key.public_key());
+            .context("Failed to encode SSH private key")
     }
 
-    let mut selected = None;
-    for line in material.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    fn public_key_line(material: &str) -> Result<String> {
+        if Self::is_private_key(material) {
+            let key = PrivateKey::from_openssh(material.as_bytes()).context("Failed to parse SSH private key")?;
+            return Self::openssh_public_line(key.public_key());
         }
-        if line.starts_with("sk-") {
-            anyhow::bail!(
-                "FIDO security-key SSH keys can sign but cannot decrypt. Store an RSA key on the token and use \
+
+        let mut selected = None;
+        for line in material.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("sk-") {
+                anyhow::bail!(
+                    "FIDO security-key SSH keys can sign but cannot decrypt. Store an RSA key on the token and use \
                  secret.ssh.pkcs11, for example a YubiKey PIV key-management key."
-            );
+                );
+            }
+            if (line.starts_with("ssh-") || line.starts_with("ecdsa-")) && selected.replace(line).is_some() {
+                anyhow::bail!("SSH key material must contain exactly one key");
+            }
         }
-        if (line.starts_with("ssh-") || line.starts_with("ecdsa-")) && selected.replace(line).is_some() {
-            anyhow::bail!("SSH key material must contain exactly one key");
+        let line = selected
+            .context("SSH key material must be an ssh-ed25519 or ssh-rsa public key, or an OpenSSH private key")?;
+        let public_key = PublicKey::from_openssh(line).context("Failed to parse SSH public key")?;
+        Self::openssh_public_line(&public_key)
+    }
+
+    fn openssh_public_line(public_key: &PublicKey) -> Result<String> {
+        match public_key.algorithm() {
+            | Algorithm::Ed25519 | Algorithm::Rsa { .. } => {},
+            | other => {
+                anyhow::bail!("SSH key type {other} is not supported for encryption. Use ssh-ed25519 or ssh-rsa.")
+            },
         }
+        public_key.to_openssh().context("Failed to encode SSH public key")
     }
-    let line =
-        selected.context("SSH key material must be an ssh-ed25519 or ssh-rsa public key, or an OpenSSH private key")?;
-    let public_key = PublicKey::from_openssh(line).context("Failed to parse SSH public key")?;
-    openssh_public_line(&public_key)
-}
 
-fn openssh_public_line(public_key: &PublicKey) -> Result<String> {
-    match public_key.algorithm() {
-        | Algorithm::Ed25519 | Algorithm::Rsa { .. } => {},
-        | other => {
-            anyhow::bail!("SSH key type {other} is not supported for encryption. Use ssh-ed25519 or ssh-rsa.")
-        },
+    #[allow(deprecated)]
+    fn recipient_from_openssh(line: &str) -> Result<age::ssh::Recipient> {
+        line.parse::<age::ssh::Recipient>()
+            .map_err(|error| anyhow::anyhow!("Failed to use SSH public key as an encryption recipient: {error:?}"))
     }
-    public_key.to_openssh().context("Failed to encode SSH public key")
-}
 
-#[allow(deprecated)]
-fn recipient_from_openssh(line: &str) -> Result<age::ssh::Recipient> {
-    line.parse::<age::ssh::Recipient>()
-        .map_err(|error| anyhow::anyhow!("Failed to use SSH public key as an encryption recipient: {error:?}"))
+    #[cfg(test)]
+    pub(crate) fn generate_ed25519() -> (String, String) {
+        let key = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).expect("ed25519 key");
+        let public = key.public_key().to_openssh().expect("public key");
+        let private = key
+            .to_openssh(ssh_key::LineEnding::LF)
+            .expect("private key")
+            .to_string();
+        (public, private)
+    }
 }
 
 #[derive(Clone)]
@@ -442,7 +440,7 @@ impl age::Callbacks for PromptCallbacks {
     }
 
     fn request_passphrase(&self, _description: &str) -> Option<SecretString> {
-        match passphrase_for(&self.passphrases, &self.fingerprint) {
+        match SshKeyManager::passphrase_for(&self.passphrases, &self.fingerprint) {
             | Ok(passphrase) => Some(SecretString::from(passphrase.to_string())),
             | Err(error) => {
                 *self
@@ -456,24 +454,13 @@ impl age::Callbacks for PromptCallbacks {
 }
 
 #[cfg(test)]
-pub(crate) fn generate_ed25519() -> (String, String) {
-    let key = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).expect("ed25519 key");
-    let public = key.public_key().to_openssh().expect("public key");
-    let private = key
-        .to_openssh(ssh_key::LineEnding::LF)
-        .expect("private key")
-        .to_string();
-    (public, private)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn round_trips_with_a_public_key_and_rejects_the_wrong_private_key() -> Result<()> {
-        let (public_key, private_key) = generate_ed25519();
-        let (_, other_private_key) = generate_ed25519();
+        let (public_key, private_key) = SshKeyManager::generate_ed25519();
+        let (_, other_private_key) = SshKeyManager::generate_ed25519();
         let mut manager = SshKeyManager::default();
 
         let ciphertext = manager.encrypt(&public_key, "sealed value")?;
@@ -492,7 +479,7 @@ mod tests {
 
     #[test]
     fn decrypts_armored_age_files_with_leading_whitespace() -> Result<()> {
-        let (public_key, private_key) = generate_ed25519();
+        let (public_key, private_key) = SshKeyManager::generate_ed25519();
         let manager = SshKeyManager::default();
         let binary = manager.encrypt(&public_key, "armored value")?;
         let mut armored = age::armor::ArmoredWriter::wrap_output(Vec::new(), age::armor::Format::AsciiArmor)
@@ -509,7 +496,7 @@ mod tests {
 
     #[test]
     fn seals_with_an_encrypted_private_key_without_prompting() {
-        let (_, private_key) = generate_ed25519();
+        let (_, private_key) = SshKeyManager::generate_ed25519();
         let key = PrivateKey::from_openssh(private_key.as_bytes()).expect("parse");
         let encrypted = key
             .encrypt(&mut rand::rngs::OsRng, "test-passphrase")
@@ -526,7 +513,7 @@ mod tests {
     fn decrypts_a_passphrase_protected_key_from_the_cache() -> Result<()> {
         let passphrase = "test-passphrase";
         let (_, encrypted_private) = encrypted_openssh(passphrase, None);
-        let fingerprint = key_fingerprint(&encrypted_private);
+        let fingerprint = SshKeyManager::key_fingerprint(&encrypted_private);
         assert!(fingerprint.starts_with("SHA256:"), "{fingerprint}");
 
         let mut manager = SshKeyManager::default();
@@ -542,7 +529,11 @@ mod tests {
         let (_, encrypted_private) = encrypted_openssh("test-passphrase", None);
         let mut manager = SshKeyManager::default();
         let ciphertext = manager.encrypt(&encrypted_private, "sealed value").expect("encrypt");
-        seed(&manager, &key_fingerprint(&encrypted_private), "wrong-passphrase");
+        seed(
+            &manager,
+            &SshKeyManager::key_fingerprint(&encrypted_private),
+            "wrong-passphrase",
+        );
 
         let error = manager.decrypt(&encrypted_private, &ciphertext).unwrap_err();
         assert_eq!(error.to_string(), PASSPHRASE_REJECTED);
@@ -554,7 +545,11 @@ mod tests {
         let (_, encrypted_private) = encrypted_openssh(passphrase, Some(ssh_key::Cipher::Aes128Cbc));
         let mut manager = SshKeyManager::default();
         let ciphertext = manager.encrypt(&encrypted_private, "sealed value")?;
-        seed(&manager, &key_fingerprint(&encrypted_private), passphrase);
+        seed(
+            &manager,
+            &SshKeyManager::key_fingerprint(&encrypted_private),
+            passphrase,
+        );
 
         assert_eq!(manager.decrypt(&encrypted_private, &ciphertext)?, "sealed value");
         Ok(())
@@ -571,13 +566,12 @@ mod tests {
     }
 
     fn encrypted_openssh(passphrase: &str, cipher: Option<ssh_key::Cipher>) -> (String, String) {
-        let (public_key, private_key) = generate_ed25519();
+        let (public_key, private_key) = SshKeyManager::generate_ed25519();
         let key = PrivateKey::from_openssh(private_key.as_bytes()).expect("parse");
         let encrypted = match cipher {
-            | Some(cipher) => {
-                key.encrypt_with_cipher(&mut rand::rngs::OsRng, cipher, passphrase)
-                    .expect("encrypt key")
-            },
+            | Some(cipher) => key
+                .encrypt_with_cipher(&mut rand::rngs::OsRng, cipher, passphrase)
+                .expect("encrypt key"),
             | None => key.encrypt(&mut rand::rngs::OsRng, passphrase).expect("encrypt key"),
         };
         let encoded = encrypted
@@ -597,7 +591,7 @@ mod tests {
 
     #[test]
     fn encrypts_with_the_private_key_and_rejects_unsupported_algorithms() {
-        let (public_key, private_key) = generate_ed25519();
+        let (public_key, private_key) = SshKeyManager::generate_ed25519();
         let manager = SshKeyManager::default();
         let from_private = manager.encrypt(&private_key, "sealed value").expect("encrypt");
         let mut manager = SshKeyManager::default();
@@ -611,8 +605,8 @@ mod tests {
 
     #[test]
     fn rejects_ambiguous_or_unusable_public_keys() {
-        let (first_public, _) = generate_ed25519();
-        let (second_public, _) = generate_ed25519();
+        let (first_public, _) = SshKeyManager::generate_ed25519();
+        let (second_public, _) = SshKeyManager::generate_ed25519();
         let manager = SshKeyManager::default();
         let two_keys = format!("{}\n{}", first_public.trim(), second_public.trim());
         let error = manager.encrypt(&two_keys, "sealed value").unwrap_err();
@@ -632,7 +626,11 @@ mod tests {
         let (_, encrypted_private) = encrypted_openssh(passphrase, None);
         let mut manager = SshKeyManager::default();
         let ciphertext = manager.encrypt(&encrypted_private, "sealed value").expect("encrypt");
-        seed(&manager, &key_fingerprint(&encrypted_private), passphrase);
+        seed(
+            &manager,
+            &SshKeyManager::key_fingerprint(&encrypted_private),
+            passphrase,
+        );
         manager.clear_cache();
 
         let error = manager.decrypt(&encrypted_private, &ciphertext).unwrap_err();

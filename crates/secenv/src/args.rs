@@ -1,14 +1,8 @@
 use {
     crate::manifest::Manifest,
-    anyhow::{
-        Context,
-        Result,
-    },
+    anyhow::{Context, Result},
     path_clean::PathClean,
-    std::{
-        path::PathBuf,
-        str::FromStr,
-    },
+    std::{path::PathBuf, str::FromStr},
     zeroize::Zeroizing,
 };
 
@@ -72,6 +66,7 @@ pub(crate) enum Command {
         force: bool,
         timeout: Option<std::time::Duration>,
         password: Option<Zeroizing<String>>,
+        secret_sources: crate::process::SecretSources,
     },
     Seal {
         manifest: Manifest,
@@ -79,6 +74,7 @@ pub(crate) enum Command {
         target: SealTarget,
         input: SealInput,
         password: Option<Zeroizing<String>>,
+        secret_sources: crate::process::SecretSources,
     },
     Init {
         path: PathBuf,
@@ -86,6 +82,62 @@ pub(crate) enum Command {
     },
     /// Print an Argon2id verifier for `profiles.<name>.auth.password`.
     AuthPassword,
+}
+
+impl Command {
+    /// Read secret-source variables and remove them from this process before any worker starts.
+    pub(crate) fn capture_secret_sources(self) -> Result<Self> {
+        match self {
+            | Self::Unlock {
+                manifest,
+                profile_name,
+                action,
+                force,
+                timeout,
+                password,
+                ..
+            } => {
+                let secret_sources = Self::capture_profile_secrets(&manifest, &profile_name)?;
+                Ok(Self::Unlock {
+                    manifest,
+                    profile_name,
+                    action,
+                    force,
+                    timeout,
+                    password,
+                    secret_sources,
+                })
+            },
+            | Self::Seal {
+                manifest,
+                profile_name,
+                target,
+                input,
+                password,
+                ..
+            } => {
+                let secret_sources = Self::capture_profile_secrets(&manifest, &profile_name)?;
+                Ok(Self::Seal {
+                    manifest,
+                    profile_name,
+                    target,
+                    input,
+                    password,
+                    secret_sources,
+                })
+            },
+            | other => Ok(other),
+        }
+    }
+
+    fn capture_profile_secrets(manifest: &Manifest, profile_name: &str) -> Result<crate::process::SecretSources> {
+        let profile = manifest
+            .profiles
+            .get(profile_name)
+            .with_context(|| format!("Profile '{profile_name}' not found in manifest"))?;
+        let names = profile.secret_environment_variables().map(str::to_owned).collect();
+        Ok(crate::process::SecretSources::capture(names))
+    }
 }
 
 pub(crate) struct ClapArgumentLoader {}
@@ -325,6 +377,7 @@ impl ClapArgumentLoader {
                 force,
                 timeout,
                 password: Self::profile_password(subc),
+                secret_sources: crate::process::SecretSources::empty(),
             }
         } else if command.subcommand_name() == Some("seal") {
             let (_, mut subc) = command.remove_subcommand().context("Missing seal arguments")?;
@@ -359,6 +412,7 @@ impl ClapArgumentLoader {
                 target,
                 input,
                 password: Self::profile_password(&subc),
+                secret_sources: crate::process::SecretSources::empty(),
             }
         } else if let Some(subc) = command.subcommand_matches("auth") {
             if subc.subcommand_matches("password").is_some() {
@@ -384,10 +438,7 @@ impl ClapArgumentLoader {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ChildCommand,
-        ClapArgumentLoader,
-    };
+    use super::{ChildCommand, ClapArgumentLoader};
 
     #[test]
     fn seal_accepts_a_direct_value_for_a_configured_file() {

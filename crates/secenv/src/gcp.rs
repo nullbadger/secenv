@@ -1,13 +1,7 @@
 use {
-    anyhow::{
-        Context,
-        Result,
-    },
+    anyhow::{Context, Result},
     base64::Engine,
-    std::process::{
-        Command,
-        Stdio,
-    },
+    std::process::Stdio,
     zeroize::Zeroize,
 };
 
@@ -62,7 +56,11 @@ impl GcpSecretManager {
         let payload = std::str::from_utf8(encoded)
             .context("GCP secret payload is not valid base64 text")?
             .trim();
-        let decoded = base64::engine::general_purpose::URL_SAFE.decode(payload);
+        // Secret Manager's payload.data is standard base64. URL-safe is accepted
+        // so older fixtures still decode.
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload));
         encoded.zeroize();
         let decoded = decoded.context("GCP secret payload is not valid base64")?;
         match String::from_utf8(decoded) {
@@ -75,14 +73,19 @@ impl GcpSecretManager {
         }
     }
 
-    pub(crate) fn access_secret(&self, spec: &GcpSecretSpec, removed_env_vars: &[String]) -> Result<String> {
+    pub(crate) fn access_secret(
+        &self,
+        spec: &GcpSecretSpec,
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+    ) -> Result<String> {
         let (project, secret_name, fqn_version) = spec
             .parse_fqn()
             .context("Invalid GCP secret format. Expected 'projects/<project>/secrets/<name>'")?;
 
         let version = spec.effective_version(fqn_version)?;
 
-        let mut cmd = Command::new("gcloud");
+        let mut cmd = crate::process::ProviderCommand::prepare("gcloud", sources, environment)?;
         cmd.args([
             "secrets",
             "versions",
@@ -95,21 +98,22 @@ impl GcpSecretManager {
         .arg(secret_name)
         .arg("--project")
         .arg(project);
-        crate::process::remove_environment_variables(&mut cmd, removed_env_vars);
 
         let mut output = cmd
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
             .context("Failed to execute gcloud to access secret")?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let error = anyhow::anyhow!("gcloud failed: {}", stderr);
+            let excerpt = crate::process::ProviderCommand::stderr_excerpt(&output.stderr);
+            let error = anyhow::anyhow!("gcloud failed: {excerpt}");
             output.stdout.zeroize();
+            output.stderr.zeroize();
             return Err(error);
         }
+        output.stderr.zeroize();
+        crate::process::ProviderCommand::bounded_output(&output.stdout, crate::process::MAX_SECRET_BYTES * 2)?;
 
         Self::decode_payload(&mut output.stdout)
     }

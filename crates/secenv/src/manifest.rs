@@ -1,33 +1,22 @@
 use {
     crate::{
         auth::ProfileAuth,
-        aws::{
-            AwsSecretManager,
-            AwsSecretSpec,
-        },
-        gcp::{
-            GcpSecretManager,
-            GcpSecretSpec,
-        },
+        aws::{AwsSecretManager, AwsSecretSpec},
+        gcp::{GcpSecretManager, GcpSecretSpec},
         sealed::ResolvedSealedSecret,
     },
-    anyhow::{
-        Context,
-        Result,
-    },
+    anyhow::{Context, Result},
     base64::Engine,
     hocon::HoconLoader,
+    path_clean::PathClean,
     semver::Version,
-    serde::{
-        Deserialize,
-        Serialize,
-    },
+    serde::{Deserialize, Serialize},
     std::{
         collections::HashMap,
         fmt,
-        path::PathBuf,
+        path::{Path, PathBuf},
     },
-    zeroize::Zeroizing,
+    zeroize::{Zeroize, Zeroizing},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,6 +24,14 @@ use {
 pub(crate) enum EncodedValue {
     Literal(String),
     Base64(String),
+}
+
+impl Drop for EncodedValue {
+    fn drop(&mut self) {
+        match self {
+            | Self::Literal(value) | Self::Base64(value) => value.zeroize(),
+        }
+    }
 }
 
 impl fmt::Debug for EncodedValue {
@@ -55,11 +52,9 @@ impl EncodedValue {
     pub(crate) fn decode_bytes(&self) -> Result<Vec<u8>> {
         match self {
             | EncodedValue::Literal(value) => Ok(value.as_bytes().to_vec()),
-            | EncodedValue::Base64(value) => {
-                base64::engine::general_purpose::STANDARD
-                    .decode(value)
-                    .context("Failed to decode base64 value")
-            },
+            | EncodedValue::Base64(value) => base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .context("Failed to decode base64 value"),
         }
     }
 }
@@ -154,14 +149,17 @@ impl fmt::Debug for SecretAllocation {
 }
 
 impl SecretAllocation {
-    pub(crate) fn resolve(&self, removed_env_vars: &[String]) -> Result<String> {
+    pub(crate) fn resolve(
+        &self,
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+        base_dir: &Path,
+    ) -> Result<String> {
         match self {
             | SecretAllocation::Literal(encoded_value) => encoded_value.decode(),
-            | SecretAllocation::File(file_path) => {
-                std::fs::read_to_string(file_path).context(format!("Failed to read file: {}", file_path))
-            },
+            | SecretAllocation::File(file_path) => Self::read_file(base_dir, file_path),
             | SecretAllocation::Env(variable) => {
-                Self::resolve_environment_variable_with(variable, |name| std::env::var(name))
+                Self::resolve_environment_variable_with(variable, |name| sources.get(name))
             },
             | SecretAllocation::Gcp { secret, version } => {
                 let spec = GcpSecretSpec {
@@ -169,7 +167,7 @@ impl SecretAllocation {
                     version: version.clone(),
                 };
                 GcpSecretManager
-                    .access_secret(&spec, removed_env_vars)
+                    .access_secret(&spec, sources, environment)
                     .context("Failed to access GCP secret")
             },
             | SecretAllocation::Aws {
@@ -183,7 +181,7 @@ impl SecretAllocation {
                     region: region.clone(),
                 };
                 AwsSecretManager
-                    .access_secret(&spec, removed_env_vars)
+                    .access_secret(&spec, sources, environment)
                     .context("Failed to access AWS secret")
             },
             | SecretAllocation::Pkcs11(_) => {
@@ -202,7 +200,9 @@ impl SecretAllocation {
     }
 
     fn resolve_environment_variable_with<F>(variable: &str, lookup: F) -> Result<String>
-    where F: FnOnce(&str) -> std::result::Result<String, std::env::VarError> {
+    where
+        F: FnOnce(&str) -> std::result::Result<String, std::env::VarError>,
+    {
         if variable.is_empty() || variable.contains('=') || variable.contains('\0') {
             anyhow::bail!("Invalid environment variable name for secret source");
         }
@@ -282,6 +282,7 @@ impl Manifest {
         manifest.source_path = source_path;
         manifest.validate_version()?;
         manifest.validate_profiles()?;
+        manifest.enforce_private_permissions()?;
         Ok(manifest)
     }
 
@@ -299,7 +300,7 @@ impl Manifest {
             return Ok(());
         }
 
-        ensure_compatible_version(env!("CARGO_PKG_VERSION"), &self.version)
+        Self::ensure_compatible_version(env!("CARGO_PKG_VERSION"), &self.version)
     }
 
     fn validate_profiles(&self) -> Result<()> {
@@ -311,112 +312,134 @@ impl Manifest {
         Ok(())
     }
 
-    /// Warn if the config file has insecure permissions (group/world-writable).
+    /// Refuse a config another user can rewrite. Ciphertext and key paths in a
+    /// writable file are not a trust boundary.
     #[cfg(unix)]
-    pub(crate) fn warn_if_insecure_permissions(&self) {
+    pub(crate) fn enforce_private_permissions(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = std::fs::metadata(&self.source_path) {
-            let mode = meta.mode();
-            if mode & 0o002 != 0 {
-                eprintln!(
-                    "WARNING: Config file '{}' is world-writable (mode {:04o}). This is a security risk.",
-                    self.source_path.display(),
-                    mode & 0o777
-                );
-            }
-            if mode & 0o020 != 0 {
-                eprintln!(
-                    "WARNING: Config file '{}' is group-writable (mode {:04o}). This may be a security risk.",
-                    self.source_path.display(),
-                    mode & 0o777
-                );
-            }
+        let metadata = std::fs::metadata(&self.source_path)
+            .with_context(|| format!("Failed to inspect config file '{}'", self.source_path.display()))?;
+        let mode = metadata.mode();
+        if mode & 0o022 != 0 {
+            anyhow::bail!(
+                "Config file '{}' is group- or world-writable (mode {:04o}). Refusing to load it.",
+                self.source_path.display(),
+                mode & 0o777
+            );
         }
+        Ok(())
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn warn_if_insecure_permissions(&self) {}
+    pub(crate) fn enforce_private_permissions(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Build an example manifest suitable for `init`.
     pub(crate) fn example(source_path: PathBuf) -> Self {
         let mut vars = HashMap::new();
 
-        vars.insert("APP_NAME".to_string(), ContentWrapper {
-            inner: Content::Plain(EncodedValue::Literal("myapp".to_string())),
-        });
+        vars.insert(
+            "APP_NAME".to_string(),
+            ContentWrapper {
+                inner: Content::Plain(EncodedValue::Literal("myapp".to_string())),
+            },
+        );
 
-        vars.insert("DB_HOST_EXAMPLE".to_string(), ContentWrapper {
-            inner: Content::Plain(EncodedValue::Base64("bG9jYWxob3N0".to_string())),
-        });
+        vars.insert(
+            "DB_HOST_EXAMPLE".to_string(),
+            ContentWrapper {
+                inner: Content::Plain(EncodedValue::Base64("bG9jYWxob3N0".to_string())),
+            },
+        );
 
-        vars.insert("SECRET_TOKEN_EXAMPLE".to_string(), ContentWrapper {
-            inner: Content::Secure {
-                secret: SecretWrapper {
-                    inner: Secret::Ssh(SecretAllocationWrapper {
-                        inner: SecretAllocation::File("/path/to/id_ed25519".to_string()),
-                    }),
-                },
-                value: EncodedValueWrapper {
-                    inner: EncodedValue::Literal("-----BEGIN AGE ENCRYPTED FILE-----...".to_string()),
+        vars.insert(
+            "SECRET_TOKEN_EXAMPLE".to_string(),
+            ContentWrapper {
+                inner: Content::Secure {
+                    secret: SecretWrapper {
+                        inner: Secret::Ssh(SecretAllocationWrapper {
+                            inner: SecretAllocation::File("/path/to/id_ed25519".to_string()),
+                        }),
+                    },
+                    value: EncodedValueWrapper {
+                        inner: EncodedValue::Literal("-----BEGIN AGE ENCRYPTED FILE-----...".to_string()),
+                    },
                 },
             },
-        });
+        );
 
-        vars.insert("API_KEY_EXAMPLE".to_string(), ContentWrapper {
-            inner: Content::Secure {
-                secret: SecretWrapper {
-                    inner: Secret::Ssh(SecretAllocationWrapper {
-                        inner: SecretAllocation::Gcp {
-                            secret: "projects/myproject/secrets/my-ssh-key".to_string(),
-                            version: Some("latest".to_string()),
-                        },
-                    }),
-                },
-                value: EncodedValueWrapper {
-                    inner: EncodedValue::Base64("<base64-encoded-age-file>".to_string()),
+        vars.insert(
+            "API_KEY_EXAMPLE".to_string(),
+            ContentWrapper {
+                inner: Content::Secure {
+                    secret: SecretWrapper {
+                        inner: Secret::Ssh(SecretAllocationWrapper {
+                            inner: SecretAllocation::Gcp {
+                                secret: "projects/myproject/secrets/my-ssh-key".to_string(),
+                                version: Some("latest".to_string()),
+                            },
+                        }),
+                    },
+                    value: EncodedValueWrapper {
+                        inner: EncodedValue::Base64("<base64-encoded-age-file>".to_string()),
+                    },
                 },
             },
-        });
+        );
 
         let mut files = HashMap::new();
 
-        files.insert("./config.json".to_string(), ContentWrapper {
-            inner: Content::Plain(EncodedValue::Literal("{\"key\": \"value\"}".to_string())),
-        });
+        files.insert(
+            "./config.json".to_string(),
+            ContentWrapper {
+                inner: Content::Plain(EncodedValue::Literal("{\"key\": \"value\"}".to_string())),
+            },
+        );
 
-        files.insert("./credentials.key".to_string(), ContentWrapper {
-            inner: Content::Secure {
-                secret: SecretWrapper {
-                    inner: Secret::Ssh(SecretAllocationWrapper {
-                        inner: SecretAllocation::File("/path/to/id_ed25519".to_string()),
-                    }),
+        files.insert(
+            "./credentials.key".to_string(),
+            ContentWrapper {
+                inner: Content::Secure {
+                    secret: SecretWrapper {
+                        inner: Secret::Ssh(SecretAllocationWrapper {
+                            inner: SecretAllocation::File("/path/to/id_ed25519".to_string()),
+                        }),
+                    },
+                    value: EncodedValueWrapper {
+                        inner: EncodedValue::Literal("-----BEGIN AGE ENCRYPTED FILE-----...".to_string()),
+                    },
                 },
-                value: EncodedValueWrapper {
-                    inner: EncodedValue::Literal("-----BEGIN AGE ENCRYPTED FILE-----...".to_string()),
+            },
+        );
+
+        files.insert(
+            "./aws-certificate.pem".to_string(),
+            ContentWrapper {
+                inner: Content::Aws {
+                    secret: "my-app/certificates/tls-cert".to_string(),
+                    version: None,
+                    region: Some("us-east-1".to_string()),
                 },
             },
-        });
+        );
 
-        files.insert("./aws-certificate.pem".to_string(), ContentWrapper {
-            inner: Content::Aws {
-                secret: "my-app/certificates/tls-cert".to_string(),
-                version: None,
-                region: Some("us-east-1".to_string()),
+        files.insert(
+            "./gcs-certificate.pem".to_string(),
+            ContentWrapper {
+                inner: Content::Gcs {
+                    secret: "projects/myproject/secrets/tls-cert".to_string(),
+                    version: Some("latest".to_string()),
+                },
             },
-        });
-
-        files.insert("./gcs-certificate.pem".to_string(), ContentWrapper {
-            inner: Content::Gcs {
-                secret: "projects/myproject/secrets/tls-cert".to_string(),
-                version: Some("latest".to_string()),
-            },
-        });
+        );
 
         let default_profile = ManifestProfile {
             auth: None,
             sealed: None,
             files,
             env: ManifestEnv {
+                inherit: false,
                 keep: Some(vec!["^PATH$".to_string(), "^LC_.*".to_string()]),
                 vars,
                 from: vec![FromLocationWrapper {
@@ -457,21 +480,23 @@ pub(crate) struct ManifestProfile {
     pub(crate) env: ManifestEnv,
 }
 
-fn ensure_compatible_version(cli_version: &str, config_version: &str) -> Result<()> {
-    let cli_version = Version::parse(cli_version).context("Failed to parse CLI version")?;
-    let config_version = Version::parse(config_version)
-        .with_context(|| format!("Invalid version format in config: '{config_version}'"))?;
-    if config_version.major != cli_version.major {
-        anyhow::bail!(
+impl Manifest {
+    fn ensure_compatible_version(cli_version: &str, config_version: &str) -> Result<()> {
+        let cli_version = Version::parse(cli_version).context("Failed to parse CLI version")?;
+        let config_version = Version::parse(config_version)
+            .with_context(|| format!("Invalid version format in config: '{config_version}'"))?;
+        if config_version.major != cli_version.major {
+            anyhow::bail!(
             "Config version {config_version} is incompatible with CLI version {cli_version}. Major version mismatch."
         );
+        }
+        if config_version > cli_version {
+            anyhow::bail!(
+                "Config version {config_version} is newer than CLI version {cli_version}. Please upgrade the CLI."
+            );
+        }
+        Ok(())
     }
-    if config_version > cli_version {
-        anyhow::bail!(
-            "Config version {config_version} is newer than CLI version {cli_version}. Please upgrade the CLI."
-        );
-    }
-    Ok(())
 }
 
 impl ManifestProfile {
@@ -491,7 +516,16 @@ impl ManifestProfile {
         Ok(())
     }
 
-    pub(crate) fn secret_environment_variables(&self) -> impl Iterator<Item=&str> {
+    pub(crate) fn renders_files(&self) -> bool {
+        if !self.files.is_empty() {
+            return true;
+        }
+        self.sealed
+            .as_ref()
+            .is_some_and(|sealed| !sealed.files.is_empty() || !sealed.templates.is_empty())
+    }
+
+    pub(crate) fn secret_environment_variables(&self) -> impl Iterator<Item = &str> {
         self.sealed
             .iter()
             .flat_map(SealedFiles::environment_variables)
@@ -523,7 +557,7 @@ pub(crate) struct SealedFiles {
 }
 
 impl SealedFiles {
-    pub(crate) fn environment_variables(&self) -> impl Iterator<Item=&str> {
+    pub(crate) fn environment_variables(&self) -> impl Iterator<Item = &str> {
         self.files
             .values()
             .map(|file| &file.secret)
@@ -632,14 +666,19 @@ impl fmt::Debug for FromLocation {
 
 impl FromLocation {
     /// Fetch the raw string content from this source.
-    pub(crate) fn resolve(&self, removed_env_vars: &[String]) -> Result<String> {
+    pub(crate) fn resolve(
+        &self,
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+        base_dir: &Path,
+    ) -> Result<String> {
         match self {
             | FromLocation::Gcs { secret, version } => {
                 let spec = GcpSecretSpec {
                     secret: secret.to_string(),
                     version: version.as_ref().map(|v| v.to_string()),
                 };
-                GcpSecretManager.access_secret(&spec, removed_env_vars)
+                GcpSecretManager.access_secret(&spec, sources, environment)
             },
             | FromLocation::Aws {
                 secret,
@@ -651,10 +690,10 @@ impl FromLocation {
                     version: version.as_ref().map(|v| v.to_string()),
                     region: region.as_ref().map(|r| r.to_string()),
                 };
-                AwsSecretManager.access_secret(&spec, removed_env_vars)
+                AwsSecretManager.access_secret(&spec, sources, environment)
             },
             | FromLocation::File(file_path) => {
-                std::fs::read_to_string(file_path).context(format!("Failed to read env file: {}", file_path))
+                SecretAllocation::read_file(base_dir, file_path).context("Failed to read env file")
             },
         }
     }
@@ -670,6 +709,10 @@ pub(crate) struct FromLocationWrapper {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub(crate) struct ManifestEnv {
+    /// Inherit the full host environment. The default is a small allowlist.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) inherit: bool,
+
     #[serde(default)]
     pub(crate) keep: Option<Vec<String>>,
 
@@ -731,33 +774,37 @@ impl Content {
     pub(crate) fn resolve(
         &self,
         ssh_keys: &mut crate::ssh::SshKeyManager,
-        removed_env_vars: &[String],
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+        base_dir: &Path,
     ) -> Result<String> {
         match self {
             | Content::Plain(encoded_value) => encoded_value.decode(),
             | Content::Secure { secret, value } => {
                 let ciphertext = value.inner.decode_bytes()?;
+                if ciphertext.len() > crate::process::MAX_SECRET_BYTES {
+                    anyhow::bail!(
+                        "Encrypted value exceeds the {} byte limit",
+                        crate::process::MAX_SECRET_BYTES
+                    );
+                }
                 match &secret.inner {
-                    | Secret::Ssh(allocation_wrapper) => {
-                        ssh_keys
-                            .decrypt_allocation(&allocation_wrapper.inner, &ciphertext, removed_env_vars)
-                            .context("Failed to decrypt value with SSH key")
-                    },
+                    | Secret::Ssh(allocation_wrapper) => ssh_keys
+                        .decrypt_allocation(&allocation_wrapper.inner, &ciphertext, sources, environment, base_dir)
+                        .context("Failed to decrypt value with SSH key"),
                 }
             },
             | Content::Sealed { secret, value } => {
-                ResolvedSealedSecret::load(secret, removed_env_vars)?.open_marker(value, ssh_keys)
+                ResolvedSealedSecret::load(secret, sources, environment, base_dir)?.open_marker(value, ssh_keys)
             },
-            | Content::File(file_path) => {
-                std::fs::read_to_string(file_path).context(format!("Failed to read file: {}", file_path))
-            },
+            | Content::File(file_path) => SecretAllocation::read_file(base_dir, file_path),
             | Content::Gcs { secret, version } => {
                 let spec = GcpSecretSpec {
                     secret: secret.clone(),
                     version: version.clone(),
                 };
                 GcpSecretManager
-                    .access_secret(&spec, removed_env_vars)
+                    .access_secret(&spec, sources, environment)
                     .context("Failed to access GCP secret")
             },
             | Content::Aws {
@@ -771,7 +818,7 @@ impl Content {
                     region: region.clone(),
                 };
                 AwsSecretManager
-                    .access_secret(&spec, removed_env_vars)
+                    .access_secret(&spec, sources, environment)
                     .context("Failed to access AWS secret")
             },
         }
@@ -781,23 +828,70 @@ impl Content {
         &self,
         plaintext: &str,
         ssh_keys: &crate::ssh::SshKeyManager,
-        removed_env_vars: &[String],
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+        base_dir: &Path,
     ) -> Result<String> {
         let Self::Sealed { secret, .. } = self else {
             anyhow::bail!("Environment variable is not configured as a sealed value");
         };
-        ResolvedSealedSecret::load(secret, removed_env_vars)?.seal_marker(plaintext, ssh_keys)
+        if plaintext.len() > crate::process::MAX_SECRET_BYTES {
+            anyhow::bail!("Plaintext exceeds the {} byte limit", crate::process::MAX_SECRET_BYTES);
+        }
+        ResolvedSealedSecret::load(secret, sources, environment, base_dir)?.seal_marker(plaintext, ssh_keys)
     }
 
     pub(crate) fn resolve_temporary_file(
         &self,
         ssh_keys: &mut crate::ssh::SshKeyManager,
-        removed_env_vars: &[String],
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+        base_dir: &Path,
     ) -> Result<String> {
         if matches!(self, Self::Sealed { .. }) {
             anyhow::bail!("Sealed inline content is supported only for profile environment variables");
         }
-        self.resolve(ssh_keys, removed_env_vars)
+        self.resolve(ssh_keys, sources, environment, base_dir)
+    }
+}
+
+impl SecretAllocation {
+    fn read_file(base_dir: &Path, configured: &str) -> Result<String> {
+        let path = Self::resolve_path(base_dir, configured)?;
+        let metadata = std::fs::metadata(&path).with_context(|| format!("Failed to inspect '{}'", path.display()))?;
+        if !metadata.is_file() {
+            anyhow::bail!("'{}' is not a regular file", path.display());
+        }
+        if metadata.len() > crate::process::MAX_SECRET_BYTES as u64 {
+            anyhow::bail!(
+                "'{}' exceeds the {} byte limit",
+                path.display(),
+                crate::process::MAX_SECRET_BYTES
+            );
+        }
+        let text =
+            std::fs::read_to_string(&path).with_context(|| format!("Failed to read file: {}", path.display()))?;
+        if text.len() > crate::process::MAX_SECRET_BYTES {
+            anyhow::bail!(
+                "'{}' exceeds the {} byte limit",
+                path.display(),
+                crate::process::MAX_SECRET_BYTES
+            );
+        }
+        Ok(text)
+    }
+
+    fn resolve_path(base_dir: &Path, configured: &str) -> Result<PathBuf> {
+        if configured.is_empty() || configured.contains('\0') {
+            anyhow::bail!("File path must be a non-empty path without a null byte");
+        }
+        let path = Path::new(configured);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir.join(path)
+        };
+        Ok(resolved.clean())
     }
 }
 
@@ -811,10 +905,8 @@ pub(crate) struct ContentWrapper {
 impl ContentWrapper {
     fn secret_environment_variable(&self) -> Option<&str> {
         match &self.inner {
-            | Content::Secure { secret, .. } => {
-                match &secret.inner {
-                    | Secret::Ssh(allocation) => allocation.inner.environment_variable(),
-                }
+            | Content::Secure { secret, .. } => match &secret.inner {
+                | Secret::Ssh(allocation) => allocation.inner.environment_variable(),
             },
             | Content::Sealed { secret, .. } => secret.environment_variable(),
             | Content::Plain(_) | Content::File(_) | Content::Gcs { .. } | Content::Aws { .. } => None,
@@ -923,12 +1015,15 @@ mod tests {
         )?;
 
         let vars = &manifest.profiles["default"].env.vars;
-        assert!(matches!(vars["API_TOKEN"].inner, Content::Sealed {
-            secret: SealedSecretWrapper {
-                inner: SealedSecret::Ssh(_),
-            },
-            ..
-        }));
+        assert!(matches!(
+            vars["API_TOKEN"].inner,
+            Content::Sealed {
+                secret: SealedSecretWrapper {
+                    inner: SealedSecret::Ssh(_),
+                },
+                ..
+            }
+        ));
         assert!(matches!(
             &vars["DATABASE_PASSWORD"].inner,
             Content::Sealed {
@@ -953,28 +1048,64 @@ mod tests {
             value: String::new(),
         };
         let ssh_keys = crate::ssh::SshKeyManager::default();
-        let marker = placeholder.seal("database-password", &ssh_keys, &[])?;
+        let marker = placeholder.seal(
+            "database-password",
+            &ssh_keys,
+            &crate::process::SecretSources::empty(),
+            &crate::process::ChildEnvironment::new(false, None),
+            Path::new("."),
+        )?;
         let content = Content::Sealed {
             secret: secret.clone(),
             value: marker,
         };
         let mut ssh_keys = crate::ssh::SshKeyManager::default();
-        assert_eq!(content.resolve(&mut ssh_keys, &[])?, "database-password");
+        assert_eq!(
+            content.resolve(
+                &mut ssh_keys,
+                &crate::process::SecretSources::empty(),
+                &crate::process::ChildEnvironment::new(false, None),
+                Path::new(".")
+            )?,
+            "database-password"
+        );
 
         let unmarked = Content::Sealed {
             secret: secret.clone(),
             value: "database-password".to_string(),
         };
-        assert!(unmarked.resolve(&mut ssh_keys, &[]).is_err());
+        assert!(unmarked
+            .resolve(
+                &mut ssh_keys,
+                &crate::process::SecretSources::empty(),
+                &crate::process::ChildEnvironment::new(false, None),
+                Path::new(".")
+            )
+            .is_err());
 
         let mismatched = Content::Sealed {
             secret,
             value: "ENC[SSH,Y2lwaGVydGV4dA==]".to_string(),
         };
-        assert!(format!("{:#}", mismatched.resolve(&mut ssh_keys, &[]).unwrap_err())
-            .contains("configured for ARGON2ID.XCHACHA20.POLY1305"));
+        assert!(format!(
+            "{:#}",
+            mismatched
+                .resolve(
+                    &mut ssh_keys,
+                    &crate::process::SecretSources::empty(),
+                    &crate::process::ChildEnvironment::new(false, None),
+                    Path::new(".")
+                )
+                .unwrap_err()
+        )
+        .contains("configured for ARGON2ID.XCHACHA20.POLY1305"));
         assert!(mismatched
-            .resolve_temporary_file(&mut ssh_keys, &[])
+            .resolve_temporary_file(
+                &mut ssh_keys,
+                &crate::process::SecretSources::empty(),
+                &crate::process::ChildEnvironment::new(false, None),
+                Path::new(".")
+            )
             .unwrap_err()
             .to_string()
             .contains("only for profile environment variables"));
@@ -1141,12 +1272,15 @@ mod tests {
             .secret_environment_variables()
             .collect::<Vec<_>>();
         variables.sort_unstable();
-        assert_eq!(variables, vec![
-            "SECENV_ENV_KEY",
-            "SECENV_FILE_KEY",
-            "SECENV_PASSWORD_KEY",
-            "SECENV_SEALED_KEY"
-        ]);
+        assert_eq!(
+            variables,
+            vec![
+                "SECENV_ENV_KEY",
+                "SECENV_FILE_KEY",
+                "SECENV_PASSWORD_KEY",
+                "SECENV_SEALED_KEY"
+            ]
+        );
         Ok(())
     }
 
@@ -1178,7 +1312,14 @@ mod tests {
         let SealedSecret::Ssh(allocation) = secret else {
             anyhow::bail!("expected an SSH secret");
         };
-        let error = allocation.inner.resolve(&[]).unwrap_err();
+        let error = allocation
+            .inner
+            .resolve(
+                &crate::process::SecretSources::empty(),
+                &crate::process::ChildEnvironment::new(false, None),
+                Path::new("."),
+            )
+            .unwrap_err();
         assert!(error.to_string().contains("not a string secret"));
         Ok(())
     }
@@ -1214,17 +1355,17 @@ mod tests {
 
     #[test]
     fn version_compatibility_rejects_a_newer_or_different_major_config() {
-        assert!(ensure_compatible_version("1.2.0", "1.2.0").is_ok());
-        assert!(ensure_compatible_version("1.2.0", "1.1.9").is_ok());
-        assert!(ensure_compatible_version("1.2.0", "1.3.0")
+        assert!(Manifest::ensure_compatible_version("1.2.0", "1.2.0").is_ok());
+        assert!(Manifest::ensure_compatible_version("1.2.0", "1.1.9").is_ok());
+        assert!(Manifest::ensure_compatible_version("1.2.0", "1.3.0")
             .unwrap_err()
             .to_string()
             .contains("newer"));
-        assert!(ensure_compatible_version("1.2.0", "2.0.0")
+        assert!(Manifest::ensure_compatible_version("1.2.0", "2.0.0")
             .unwrap_err()
             .to_string()
             .contains("Major"));
-        assert!(ensure_compatible_version("1.2.0", "not-a-version").is_err());
+        assert!(Manifest::ensure_compatible_version("1.2.0", "not-a-version").is_err());
     }
 
     #[test]
@@ -1237,8 +1378,18 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("secret.txt");
         std::fs::write(&path, "value\n")?;
-        let from_file = SecretAllocation::File(path.display().to_string()).resolve(&[])?;
+        let from_file = SecretAllocation::File(path.display().to_string()).resolve(
+            &crate::process::SecretSources::empty(),
+            &crate::process::ChildEnvironment::new(false, None),
+            Path::new("."),
+        )?;
         assert_eq!(from_file, "value\n");
+        let relative = SecretAllocation::File("secret.txt".to_string()).resolve(
+            &crate::process::SecretSources::empty(),
+            &crate::process::ChildEnvironment::new(false, None),
+            directory.path(),
+        )?;
+        assert_eq!(relative, "value\n");
 
         let invalid = EncodedValue::Base64("!!!!".to_string());
         assert!(invalid.decode().is_err());

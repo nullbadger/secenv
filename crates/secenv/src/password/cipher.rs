@@ -1,30 +1,12 @@
 use {
     anyhow::Result,
-    argon2::{
-        Algorithm,
-        Argon2,
-        Block,
-        Params,
-        Version,
-    },
+    argon2::{Algorithm, Argon2, Block, Params, Version},
     chacha20poly1305::{
-        aead::{
-            Aead,
-            KeyInit,
-            Payload,
-        },
-        Key,
-        XChaCha20Poly1305,
-        XNonce,
+        aead::{Aead, KeyInit, Payload},
+        Key, XChaCha20Poly1305, XNonce,
     },
-    rand::{
-        rngs::OsRng,
-        RngCore,
-    },
-    zeroize::{
-        Zeroize,
-        Zeroizing,
-    },
+    rand::{rngs::OsRng, RngCore},
+    zeroize::{Zeroize, Zeroizing},
 };
 
 const FORMAT_VERSION: u8 = 1;
@@ -55,10 +37,13 @@ impl Cipher {
         let key = Self::derive_key(passphrase, &salt)?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
         let ciphertext = cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload {
-                msg: plaintext.as_bytes(),
-                aad: AAD,
-            })
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: AAD,
+                },
+            )
             .map_err(|_| anyhow::anyhow!("Failed to encrypt value with Argon2id/XChaCha20-Poly1305"));
         let ciphertext = ciphertext?;
 
@@ -90,10 +75,13 @@ impl Cipher {
         let key = Self::derive_key(passphrase, salt)?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
         let plaintext = cipher
-            .decrypt(XNonce::from_slice(nonce), Payload {
-                msg: ciphertext,
-                aad: AAD,
-            })
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: AAD,
+                },
+            )
             .map_err(|_| anyhow::anyhow!("Failed to decrypt Argon2id/XChaCha20-Poly1305 value"));
         let plaintext = plaintext?;
 

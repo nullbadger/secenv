@@ -1,12 +1,6 @@
 use {
-    anyhow::{
-        Context,
-        Result,
-    },
-    std::process::{
-        Command,
-        Stdio,
-    },
+    anyhow::{Context, Result},
+    std::process::{Command, Stdio},
     zeroize::Zeroize,
 };
 
@@ -41,8 +35,13 @@ impl AwsSecretSpec {
 pub(crate) struct AwsSecretManager;
 
 impl AwsSecretManager {
-    pub(crate) fn access_secret(&self, spec: &AwsSecretSpec, removed_env_vars: &[String]) -> Result<String> {
-        let mut cmd = Command::new("aws");
+    pub(crate) fn access_secret(
+        &self,
+        spec: &AwsSecretSpec,
+        sources: &crate::process::SecretSources,
+        environment: &crate::process::ChildEnvironment,
+    ) -> Result<String> {
+        let mut cmd = crate::process::ProviderCommand::prepare("aws", sources, environment)?;
         cmd.args(["secretsmanager", "get-secret-value"])
             .arg("--secret-id")
             .arg(&spec.secret)
@@ -56,27 +55,32 @@ impl AwsSecretManager {
         if let Some(region) = &spec.region {
             cmd.arg("--region").arg(region);
         }
-        crate::process::remove_environment_variables(&mut cmd, removed_env_vars);
 
         let mut output = cmd
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
             .context("Failed to execute aws CLI to access secret")?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let error = anyhow::anyhow!("aws CLI failed: {}", stderr);
+            let excerpt = crate::process::ProviderCommand::stderr_excerpt(&output.stderr);
+            let error = anyhow::anyhow!("aws CLI failed: {excerpt}");
             output.stdout.zeroize();
+            output.stderr.zeroize();
             return Err(error);
         }
+        output.stderr.zeroize();
+        crate::process::ProviderCommand::bounded_output(&output.stdout, crate::process::MAX_SECRET_BYTES * 2)?;
 
         let value = serde_json::from_slice::<Option<String>>(&output.stdout);
         output.stdout.zeroize();
-        value
+        let value = value
             .context("AWS SecretString output is not valid JSON")?
-            .context("AWS secret does not contain SecretString")
+            .context("AWS secret does not contain SecretString")?;
+        if value.len() > crate::process::MAX_SECRET_BYTES {
+            anyhow::bail!("AWS secret exceeds the {} byte limit", crate::process::MAX_SECRET_BYTES);
+        }
+        Ok(value)
     }
 }
 
@@ -98,12 +102,10 @@ mod tests {
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(arguments, vec![
-            "--version-stage",
-            "AWSCURRENT",
-            "--region",
-            "eu-west-1"
-        ]);
+        assert_eq!(
+            arguments,
+            vec!["--version-stage", "AWSCURRENT", "--region", "eu-west-1"]
+        );
 
         let identifier = AwsSecretSpec {
             secret: "name".to_string(),

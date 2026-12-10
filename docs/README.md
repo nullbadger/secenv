@@ -67,10 +67,13 @@ profiles.default {
   }
 
   env {
-    # Optional regex patterns of variables to keep when executing a command.
-    # If set, the child environment is cleared first, then only matching host vars are kept.
-    # If omitted, the full host environment is kept.
-    # keep = ["^PATH$", "^SHELL$", "^LC_.*"]
+    # The child, gcloud, and aws start from a small allowlist (PATH, HOME, USER,
+    # LOGNAME, LANG, LC_*, TERM, TMPDIR, and the Windows equivalents). There is
+    # no separate cloud-variable list. Secret-source variables are never inherited.
+    # inherit = true  # opt in to the full host environment
+    # keep adds names that must match the whole variable. Patterns are regular
+    # expressions, but a match must cover the entire name.
+    # keep = ["^AWS_", "^SSH_AUTH_SOCK$"]
 
     vars {
       # Plain inline values
@@ -111,7 +114,7 @@ profiles.default {
 
 Notes:
 - The config file can be in JSON or HOCON format (HOCON is a superset of JSON).
-- Relative file and sealed-template paths are resolved from the config file's directory.
+- Relative file, secret-source, env-file, and sealed-template paths are resolved from the config file's directory, not the process working directory. Absolute paths are used as given.
 - Use `secenv init` to generate a JSON example file, or write your own in HOCON format.
 - The `version` field is validated against the CLI version. The config cannot be newer than the CLI, and major versions must match.
 - SSH keys for ordinary secure variables and temporary files support `literal`, `file`, `env`, `gcp`, `aws`, and `pkcs11` sources under `secret.ssh`. A PKCS#11 key stays on the token; the PIN is prompted for.
@@ -290,10 +293,10 @@ eval "$(secenv unlock --profile production)"
 To run a command with the variables set:
 
 ```bash
-# Run a program inheriting host environment (default behavior)
+# Run a program with the default allowlist (PATH, HOME, USER, LANG, LC_*, TERM, TMPDIR)
 secenv unlock --profile production -- env | sort
 
-# With keep configured in the profile, only matching host vars are preserved
+# Opt in to the full host environment with env.inherit = true, or add names with env.keep
 secenv unlock --profile production -- printenv | sort
 
 # Execute a command (temporary files defined in the profile will be created and cleaned up)
@@ -568,23 +571,23 @@ password = "plaintext"
 password_copy = ${password}
 ```
 
-HOCON resolves `password_copy` to `"plaintext"` before secenv traverses the document. Sealing only `/password` would otherwise replace that node while canonical output persisted `password_copy` in plaintext. Secenv therefore rejects path sealing whenever the source contains `${`. During `unlock`, in-document substitutions are allowed: if `password` already contains an `ENC[...]` marker, the parser resolves `password_copy` to the same marker and structure-aware traversal decrypts both string nodes. System-environment substitutions such as `${HOME}` remain disabled.
+HOCON resolves `password_copy` to `"plaintext"` before secenv traverses the document. Sealing only `/password` would otherwise replace that node while canonical output persisted `password_copy` in plaintext. A substitution can also copy an authenticated marker into a field the application treats as a URL, a command, or a log line. Secenv therefore rejects HOCON substitutions in sealed documents for both `seal` and `unlock`. Duplicate the `ENC[...]` marker instead of using `${...}`. A JSON string that happens to contain those characters is still accepted. System-environment substitutions such as `${HOME}` remain disabled.
 
 Behavior and constraints:
 
 - A marker must occupy the complete string value. Decrypted values are emitted as strings.
 - A marker's algorithm must match its file or profile variable's configured secret type; mixed algorithms within one file are rejected.
 - `argon2id.xchacha20.poly1305` uses Argon2id with 19 MiB memory, 2 iterations, and 1 lane to derive a 256-bit key. Its versioned payload contains a random 16-byte salt, random 24-byte nonce, and authenticated XChaCha20-Poly1305 ciphertext. Use a high-entropy passphrase.
-- Environment variables used as any secret source are removed from provider helper processes and child commands run by `secenv unlock`. Defining the same name explicitly in `profiles.<profile>.env.vars` reintroduces it only for the final child. The original value remains in secenv's parent process environment.
+- Environment variables used as any secret source are removed from provider helper processes and child commands run by `secenv unlock`. Provider helpers use the same environment policy as the child. Defining the same name explicitly in `profiles.<profile>.env.vars` reintroduces it only for the final child. The original value remains in secenv's parent process environment.
 - Inside managed HOCON/JSON documents, unmarked strings and all numbers, booleans, arrays, objects, and null values are preserved. A profile variable configured with `sealed` must contain one complete marker.
-- Documents are parsed strictly as HOCON and materialized as canonical JSON, which is valid HOCON. System-environment substitutions such as `${HOME}` are disabled; normal substitutions within the document still resolve.
+- Documents are parsed strictly as HOCON and materialized as canonical JSON, which is valid HOCON. HOCON substitutions, including `${...}` copies and system-environment substitutions such as `${HOME}`, are rejected.
 - In-place source bytes, formatting, comments, and basic file permissions are restored after execution. Atomic replacement creates a new inode, so original ownership, hard-link identity, ACLs, extended attributes, and timestamps are not guaranteed to be preserved.
 - In-place files and template sources must already exist and must be regular files inside the current project directory. Symbolic links, hard-linked files on Unix, and paths outside the project are rejected.
 - Decrypted files use mode `0600` on Unix.
 - Template outputs are removed after execution. With `--force`, a pre-existing output is restored instead of deleted.
 - A template source may be configured for only one output because each output owns an independent key.
-- Restoration runs after successful commands, command failures, startup errors after replacement, timeout, Ctrl-C, and SIGTERM. It cannot run after SIGKILL, a power loss, or an unrecoverable process crash, so in-place mode should only be used where that residual risk is acceptable.
-- On timeout, Ctrl-C, or SIGTERM, `secenv` attempts to terminate and reap the immediate child process before restoring or removing secret files. Termination failures are reported; a successfully terminated timed-out command exits with status 124 after cleanup.
+- Restoration runs after successful commands, command failures, startup errors after replacement, timeout, Ctrl-C, SIGHUP, and SIGTERM. It cannot run after SIGKILL, a power loss, or an unrecoverable process crash, so in-place mode should only be used where that residual risk is acceptable. Cleanup overwrites the plaintext inode before unlinking it, so an open descriptor or hard link does not keep the secret. A crash can still leave a `.secenv-partial-*` file; the next `unlock` scrubs and removes those files in the project directory.
+- On timeout, Ctrl-C, SIGHUP, or SIGTERM, `secenv` signals the child process group, then restores or removes secret files. Termination failures are reported; a successfully terminated timed-out command exits with status 124 after cleanup.
 - Do not concurrently rename configured files or their parent directories while `secenv unlock` is active.
 - Selecting a document with no valid marker is an error, as are malformed markers and failed decryptions.
 
@@ -617,7 +620,8 @@ profiles = {
     }
     files = { ... }              # optional
     env = { 
-      keep = [<regex>],          # optional
+      inherit = false            # optional; true keeps the full host environment
+      keep = [<regex>],          # optional; each pattern must match the whole name
       vars = { ... }             # optional
     } 
   } 
@@ -725,7 +729,8 @@ Behavior:
 - Without `COMMAND`, prints POSIX `export KEY=VALUE` lines to stdout. If the profile defines temporary files, they are created and immediately cleaned up.
 - With `COMMAND`, executes it with variables set and temporary files created. Files are automatically cleaned up after the command completes.
 - With `--timeout`, attempts to terminate and reap the immediate child after the given number of seconds, cleans up plaintext files, and exits 124 when termination and cleanup succeed.
-- If `env.keep` is set in the profile, the child environment is cleared first and only host variables matching any regex in `keep` are preserved; otherwise, the full host environment is kept.
+- By default the child, `gcloud`, and `aws` environments are cleared and only a small allowlist is kept (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, plus Windows equivalents). `env.inherit = true` keeps the full host environment. `env.keep` adds regular expressions that must match an entire variable name. Default cloud credential files under the home directory are still available. Other names, such as `AWS_PROFILE` or `HTTPS_PROXY`, need `env.keep` or `env.inherit`.
+- Printing exports does not render temporary or sealed files. Pass a command when the profile defines those files.
 - Environment variables configured as secret sources are removed from provider helpers and the child environment unless explicitly reintroduced through `env.vars` for the final child.
 - Temporary files defined in `profiles.<profile>.files` are created before command execution:
   - Parent directories are automatically created if they don't exist
@@ -790,7 +795,7 @@ Notes:
 
 ## GCP requirements
 
-- Install and authenticate `gcloud` (`gcloud auth login` or service account with suitable permissions).
+- Install and authenticate `gcloud` (`gcloud auth login` or service account with suitable permissions). `gcloud` and `aws` use the profile environment policy. A non-default config variable must be passed with `env.keep` or `env.inherit`.
 - Ensure the identity has access to the relevant secrets (e.g., Secret Manager Secret Accessor).
 - Accepted secret identifier format: `projects/<project>/secrets/<name>` (optional `/versions/<version>`; defaults to `latest`).
 

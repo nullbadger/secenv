@@ -7,26 +7,12 @@
 //! cannot run pam-sys's bindgen or link a Linux PAM library.
 
 use {
-    anyhow::{
-        Context,
-        Result,
-    },
+    anyhow::{Context, Result},
     std::{
-        ffi::{
-            CStr,
-            CString,
-        },
+        ffi::{CStr, CString},
         fs::OpenOptions,
-        io::{
-            BufRead,
-            BufReader,
-            Write,
-        },
-        os::raw::{
-            c_char,
-            c_int,
-            c_void,
-        },
+        io::{BufRead, BufReader, Write},
+        os::raw::{c_char, c_int, c_void},
         panic::AssertUnwindSafe,
     },
     zeroize::Zeroize,
@@ -51,21 +37,23 @@ const PAM_DISALLOW_NULL_AUTHTOK: c_int = 0x0001;
 /// Authenticate the current user through the system PAM stack.
 ///
 /// This does not open a login session.
-pub(crate) fn authenticate(reason: &str) -> Result<()> {
-    if reason.is_empty() {
-        anyhow::bail!("System authentication reason must not be empty");
+impl SystemPam {
+    pub(crate) fn authenticate_user(reason: &str) -> Result<()> {
+        if reason.is_empty() {
+            anyhow::bail!("System authentication reason must not be empty");
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .context("System authentication requires a terminal")?;
+        let username = whoami::fallible::username().context("Failed to resolve the current user")?;
+        eprintln!("secenv is trying to {reason}");
+        Self::open()?.authenticate(&username)
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context("System authentication requires a terminal")?;
-    let username = whoami::fallible::username().context("Failed to resolve the current user")?;
-    eprintln!("secenv is trying to {reason}");
-    SystemPam::open()?.authenticate(&username)
 }
 
-struct SystemPam {
+pub(crate) struct SystemPam {
     library: libloading::Library,
 }
 
@@ -97,18 +85,18 @@ impl SystemPam {
         if started != PAM_SUCCESS {
             anyhow::bail!(
                 "Failed to start system authentication: {}",
-                explain(&strerror, handle, started)
+                Self::explain(&strerror, handle, started)
             );
         }
 
         let authenticated = unsafe { authenticate(handle, PAM_DISALLOW_NULL_AUTHTOK) };
         if authenticated != PAM_SUCCESS {
-            let message = explain(&strerror, handle, authenticated);
+            let message = Self::explain(&strerror, handle, authenticated);
             unsafe { end(handle, authenticated) };
             anyhow::bail!("System authentication failed: {message}");
         }
         let accounted = unsafe { acct_mgmt(handle, PAM_DISALLOW_NULL_AUTHTOK) };
-        let message = explain(&strerror, handle, accounted);
+        let message = Self::explain(&strerror, handle, accounted);
         unsafe { end(handle, accounted) };
         if accounted != PAM_SUCCESS {
             anyhow::bail!("System authentication rejected the current account: {message}");
@@ -163,57 +151,59 @@ unsafe extern "C" fn converse(
     appdata: *mut c_void,
 ) -> c_int {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-        converse_inner(num_msg, messages, responses, appdata)
+        Conversation::converse_inner(num_msg, messages, responses, appdata)
     }));
     result.unwrap_or(PAM_CONV_ERR)
 }
 
-unsafe fn converse_inner(
-    num_msg: c_int,
-    messages: *mut *const PamMessage,
-    responses: *mut *mut PamResponse,
-    appdata: *mut c_void,
-) -> c_int {
-    if num_msg <= 0 || messages.is_null() || responses.is_null() || appdata.is_null() {
-        return PAM_CONV_ERR;
-    }
-    let conversation = unsafe { &*(appdata as *const Conversation) };
-    let count = num_msg as usize;
-    let allocated = unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) }.cast::<PamResponse>();
-    if allocated.is_null() {
-        return PAM_BUF_ERR;
-    }
-    for index in 0..count {
-        let message = unsafe { *messages.add(index) };
-        if message.is_null() {
-            free_responses(allocated, index);
+impl Conversation {
+    unsafe fn converse_inner(
+        num_msg: c_int,
+        messages: *mut *const PamMessage,
+        responses: *mut *mut PamResponse,
+        appdata: *mut c_void,
+    ) -> c_int {
+        if num_msg <= 0 || messages.is_null() || responses.is_null() || appdata.is_null() {
             return PAM_CONV_ERR;
         }
-        let message = unsafe { &*message };
-        let reply = match message.msg_style {
-            | PAM_PROMPT_ECHO_ON => conversation.prompt(message.msg, false),
-            | PAM_PROMPT_ECHO_OFF => conversation.prompt(message.msg, true),
-            | PAM_ERROR_MSG | PAM_TEXT_INFO => {
-                if !message.msg.is_null() {
-                    eprintln!("{}", unsafe { CStr::from_ptr(message.msg) }.to_string_lossy());
-                }
-                Ok(std::ptr::null_mut())
-            },
-            | _ => Err(PAM_CONV_ERR),
-        };
-        match reply {
-            | Ok(resp) => unsafe {
-                (*allocated.add(index)).resp = resp;
-                (*allocated.add(index)).resp_retcode = 0;
-            },
-            | Err(code) => {
-                free_responses(allocated, index);
-                return code;
-            },
+        let conversation = unsafe { &*(appdata as *const Conversation) };
+        let count = num_msg as usize;
+        let allocated = unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) }.cast::<PamResponse>();
+        if allocated.is_null() {
+            return PAM_BUF_ERR;
         }
+        for index in 0..count {
+            let message = unsafe { *messages.add(index) };
+            if message.is_null() {
+                Conversation::free_responses(allocated, index);
+                return PAM_CONV_ERR;
+            }
+            let message = unsafe { &*message };
+            let reply = match message.msg_style {
+                | PAM_PROMPT_ECHO_ON => conversation.prompt(message.msg, false),
+                | PAM_PROMPT_ECHO_OFF => conversation.prompt(message.msg, true),
+                | PAM_ERROR_MSG | PAM_TEXT_INFO => {
+                    if !message.msg.is_null() {
+                        eprintln!("{}", unsafe { CStr::from_ptr(message.msg) }.to_string_lossy());
+                    }
+                    Ok(std::ptr::null_mut())
+                },
+                | _ => Err(PAM_CONV_ERR),
+            };
+            match reply {
+                | Ok(resp) => unsafe {
+                    (*allocated.add(index)).resp = resp;
+                    (*allocated.add(index)).resp_retcode = 0;
+                },
+                | Err(code) => {
+                    Conversation::free_responses(allocated, index);
+                    return code;
+                },
+            }
+        }
+        unsafe { *responses = allocated };
+        PAM_SUCCESS
     }
-    unsafe { *responses = allocated };
-    PAM_SUCCESS
 }
 
 impl Conversation {
@@ -222,8 +212,8 @@ impl Conversation {
             return Err(PAM_CONV_ERR);
         }
         let prompt = unsafe { CStr::from_ptr(prompt) }.to_string_lossy();
-        if !hidden && is_username_prompt(&prompt) {
-            return cstring(&self.username);
+        if !hidden && Self::is_username_prompt(&prompt) {
+            return Self::cstring(&self.username);
         }
         let mut value = if hidden {
             rpassword::prompt_password(prompt.as_ref()).map_err(|_| PAM_CONV_ERR)?
@@ -238,52 +228,58 @@ impl Conversation {
             BufReader::new(tty).read_line(&mut line).map_err(|_| PAM_CONV_ERR)?;
             line.trim_end_matches(['\n', '\r']).to_string()
         };
-        let encoded = cstring(&value);
+        let encoded = Self::cstring(&value);
         value.zeroize();
         encoded
     }
 }
 
-fn cstring(value: &str) -> Result<*mut c_char, c_int> {
-    CString::new(value)
-        .map(|value| value.into_raw())
-        .map_err(|_| PAM_CONV_ERR)
-}
-
-fn free_responses(responses: *mut PamResponse, count: usize) {
-    if responses.is_null() {
-        return;
+impl Conversation {
+    fn cstring(value: &str) -> Result<*mut c_char, c_int> {
+        CString::new(value)
+            .map(|value| value.into_raw())
+            .map_err(|_| PAM_CONV_ERR)
     }
-    for index in 0..count {
-        let resp = unsafe { (*responses.add(index)).resp };
-        if !resp.is_null() {
-            unsafe { drop(CString::from_raw(resp)) };
+
+    fn free_responses(responses: *mut PamResponse, count: usize) {
+        if responses.is_null() {
+            return;
         }
+        for index in 0..count {
+            let resp = unsafe { (*responses.add(index)).resp };
+            if !resp.is_null() {
+                unsafe { drop(CString::from_raw(resp)) };
+            }
+        }
+        unsafe { libc::free(responses.cast()) };
     }
-    unsafe { libc::free(responses.cast()) };
 }
 
-fn explain(strerror: &libloading::Symbol<'_, PamStrerror>, handle: *mut PamHandle, status: c_int) -> String {
-    let message = unsafe { strerror(handle, status) };
-    if message.is_null() {
-        return format!("PAM error {status}");
+impl SystemPam {
+    fn explain(strerror: &libloading::Symbol<'_, PamStrerror>, handle: *mut PamHandle, status: c_int) -> String {
+        let message = unsafe { strerror(handle, status) };
+        if message.is_null() {
+            return format!("PAM error {status}");
+        }
+        unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
     }
-    unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
 }
 
-fn is_username_prompt(prompt: &str) -> bool {
-    let prompt = prompt.to_ascii_lowercase();
-    prompt.contains("login") || prompt.contains("username") || prompt.contains("user name")
+impl Conversation {
+    fn is_username_prompt(prompt: &str) -> bool {
+        let prompt = prompt.to_ascii_lowercase();
+        prompt.contains("login") || prompt.contains("username") || prompt.contains("user name")
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_username_prompt;
+    use super::Conversation;
 
     #[test]
     fn username_prompts_are_not_asked_again() {
-        assert!(is_username_prompt("login: "));
-        assert!(is_username_prompt("Username: "));
-        assert!(!is_username_prompt("Password: "));
+        assert!(Conversation::is_username_prompt("login: "));
+        assert!(Conversation::is_username_prompt("Username: "));
+        assert!(!Conversation::is_username_prompt("Password: "));
     }
 }
