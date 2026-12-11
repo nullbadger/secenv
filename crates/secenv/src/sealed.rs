@@ -4,6 +4,8 @@ use {
     crate::{
         manifest::{SealedFile, SealedFiles, SealedSecret, SealedSecretWrapper, SealedTemplate},
         password::cipher::Cipher,
+        process::{CommandTarget, HostProcess},
+        recovery::{CrashRecovery, JournalEntry, OriginalContents, RecoverySetup, StaleJournal},
         ssh::SshKeyManager,
     },
     anyhow::{Context, Result},
@@ -47,17 +49,21 @@ impl SealedAlgorithm {
     }
 }
 
+/// How one rendered path is undone.
+///
+/// `rendered` is the descriptor of the file this run wrote. The inode is scrubbed
+/// through it, so a rename or a hard link made by the command does not keep the
+/// secret. It is `None` until the file is written, and for a run that is gone.
 enum CleanupAction {
+    /// The path held `contents` before the run.
     Restore {
         path: PathBuf,
         contents: Vec<u8>,
         permissions: Permissions,
-        identity: Option<FileIdentity>,
+        rendered: Option<File>,
     },
-    Remove {
-        path: PathBuf,
-        identity: Option<FileIdentity>,
-    },
+    /// The path did not exist before the run.
+    Remove { path: PathBuf, rendered: Option<File> },
 }
 
 impl CleanupAction {
@@ -67,9 +73,9 @@ impl CleanupAction {
         }
     }
 
-    fn set_identity(&mut self, identity: FileIdentity) {
+    fn set_rendered(&mut self, file: File) {
         match self {
-            | Self::Restore { identity: slot, .. } | Self::Remove { identity: slot, .. } => *slot = Some(identity),
+            | Self::Restore { rendered, .. } | Self::Remove { rendered, .. } => *rendered = Some(file),
         }
     }
 
@@ -79,10 +85,39 @@ impl CleanupAction {
                 path,
                 contents,
                 permissions,
-                identity,
-            } => FileStorage::restore_plaintext(path, contents, permissions, *identity),
-            | Self::Remove { path, identity } => FileStorage::remove_plaintext(path, *identity),
+                rendered,
+            } => FileStorage::restore_original(path, contents, permissions, rendered.as_mut()),
+            | Self::Remove { path, rendered } => FileStorage::remove_rendered(path, rendered.as_mut()),
         }
+    }
+
+    fn journal_entry(&self) -> JournalEntry {
+        match self {
+            | Self::Restore {
+                path,
+                contents,
+                permissions,
+                ..
+            } => JournalEntry::Restore {
+                path: path.clone(),
+                mode: FileStorage::mode_of(permissions),
+                contents: OriginalContents::new(contents.clone()),
+            },
+            | Self::Remove { path, .. } => JournalEntry::Remove { path: path.clone() },
+        }
+    }
+
+    /// The same undo for a run that is gone. Its descriptors went with it.
+    fn from_journal(entry: JournalEntry) -> Result<Self> {
+        Ok(match entry {
+            | JournalEntry::Restore { path, mode, contents } => Self::Restore {
+                permissions: FileStorage::permissions_of(&path, mode)?,
+                contents: contents.into_bytes(),
+                path,
+                rendered: None,
+            },
+            | JournalEntry::Remove { path } => Self::Remove { path, rendered: None },
+        })
     }
 }
 
@@ -99,6 +134,7 @@ pub(crate) struct SealedFileRestorer {
     actions: Arc<Mutex<Vec<CleanupAction>>>,
     lifecycle: Arc<Mutex<LifecycleState>>,
     created_directories: Arc<Mutex<Vec<PathBuf>>>,
+    recovery: Arc<Mutex<CrashRecovery>>,
 }
 
 enum LifecycleState {
@@ -107,22 +143,104 @@ enum LifecycleState {
 }
 
 impl SealedFileRestorer {
-    fn push(&self, action: CleanupAction) {
+    /// Register the undo for a path. It goes into the crash journal first, so a
+    /// path is never rendered without it.
+    fn push(&self, action: CleanupAction) -> Result<()> {
+        self.recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(&action.journal_entry())?;
         self.actions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(action);
+        Ok(())
     }
 
-    fn note_written(&self, path: &Path, identity: FileIdentity) -> Result<()> {
+    fn note_written(&self, path: &Path, mut rendered: File) -> Result<()> {
         let mut actions = self.actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let action = actions
-            .iter_mut()
-            .rev()
-            .find(|action| action.path() == path)
-            .with_context(|| format!("Missing cleanup action for written secret file '{}'", path.display()))?;
-        action.set_identity(identity);
+        match actions.iter_mut().rev().find(|action| action.path() == path) {
+            | Some(action) => {
+                action.set_rendered(rendered);
+                Ok(())
+            },
+            | None => {
+                // Nothing would undo this file later, so undo it now.
+                FileStorage::remove_rendered(path, Some(&mut rendered))?;
+                anyhow::bail!("Missing cleanup action for written secret file '{}'", path.display())
+            },
+        }
+    }
+
+    fn watch_command(&self, target: Option<CommandTarget>) -> Result<()> {
+        self.recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .watch(target)
+    }
+
+    /// Undo every journal whose run is gone, and say what was done. A journal that
+    /// cannot be undone stays for the next run. It does not hold up the others.
+    fn recover_stale(directory: &Path) {
+        let journals = match StaleJournal::collect(directory) {
+            | Ok(journals) => journals,
+            | Err(error) => return HostProcess::report(format_args!("WARNING: {error:#}")),
+        };
+        for journal in journals {
+            match Self::undo(journal) {
+                | Ok(undone) => {
+                    for path in undone {
+                        HostProcess::report(format_args!(
+                            "secenv: cleaned up '{}' after an interrupted run",
+                            path.display()
+                        ));
+                    }
+                },
+                | Err(error) => HostProcess::report(format_args!("WARNING: {error:#}")),
+            }
+        }
+    }
+
+    /// Undo the journal at `path` once its run is gone. This is the cleanup guard's
+    /// work. It blocks while that run lives.
+    pub(crate) fn recover_journal(path: &Path) -> Result<()> {
+        if let Some(journal) = StaleJournal::wait_for(path)? {
+            Self::undo(journal)?;
+        }
         Ok(())
+    }
+
+    fn undo(mut journal: StaleJournal) -> Result<Vec<PathBuf>> {
+        let mut undone = Vec::new();
+        let mut failures = Vec::new();
+        for entry in journal.take_entries().into_iter().rev() {
+            let path = entry.path().to_path_buf();
+            let Some(parent) = path.parent().filter(|parent| parent.is_dir()) else {
+                // Nothing can be undone where no directory is. A directory that was
+                // deleted took the file with it, but one that was moved still has it.
+                HostProcess::report(format_args!(
+                    "WARNING: '{}' was rendered by a run that did not clean up, and its directory no longer exists. \
+                     If the directory was moved, the file in it still holds the secret.",
+                    path.display()
+                ));
+                continue;
+            };
+            // A run that died between link and rename leaves a partial file beside the path.
+            let swept = FileStorage::sweep_partials(parent);
+            match swept.and_then(|()| CleanupAction::from_journal(entry)?.run()) {
+                | Ok(()) => undone.push(path),
+                | Err(error) => failures.push(format!("{}: {error:#}", path.display())),
+            }
+        }
+        if !failures.is_empty() {
+            anyhow::bail!(
+                "Failed to clean up after an interrupted run. Crash journal '{}' is kept for the next run: {}",
+                journal.path().display(),
+                failures.join("; ")
+            );
+        }
+        journal.discard()?;
+        Ok(undone)
     }
 
     fn record_created_directory(&self, path: PathBuf) {
@@ -150,31 +268,34 @@ impl SealedFileRestorer {
     pub(crate) fn restore_all(&self) -> Result<()> {
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *lifecycle = LifecycleState::ShuttingDown;
-        let mut pending = {
-            let mut actions = self.actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *actions)
-        };
-        let mut failed = Vec::new();
+        let mut actions = self.actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut failures = Vec::new();
 
-        while let Some(mut action) = pending.pop() {
-            if let Err(error) = action.run() {
-                failures.push(format!("{}: {}", action.path().display(), error));
-                failed.push(action);
+        // Last rendered, first undone. An action leaves the list only once it has
+        // succeeded. The list is therefore what is still to undo at every point,
+        // also when an action panics, and the crash journal is given up only
+        // when the list is empty.
+        for index in (0..actions.len()).rev() {
+            let Some(action) = actions.get_mut(index) else {
+                continue;
+            };
+            match action.run() {
+                | Ok(()) => drop(actions.remove(index)),
+                | Err(error) => failures.push(format!("{}: {error:#}", action.path().display())),
             }
         }
-
-        if !failed.is_empty() {
-            self.actions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(failed);
-            self.remove_empty_created_directories();
-            anyhow::bail!("Failed to restore sealed file(s): {}", failures.join("; "));
-        }
+        let complete = actions.is_empty();
+        drop(actions);
 
         self.remove_empty_created_directories();
-        Ok(())
+        if !complete {
+            // The journal stays. The guard or the next run tries again.
+            anyhow::bail!("Failed to restore sealed file(s): {}", failures.join("; "));
+        }
+        self.recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish()
     }
 
     fn remove_empty_created_directories(&self) {
@@ -304,7 +425,9 @@ pub(crate) struct SealedFileManager {
 }
 
 impl SealedFileManager {
-    pub(crate) fn new(base_dir: PathBuf) -> Result<Self> {
+    /// `recovery` is `None` when no state directory could be found. Such a manager
+    /// refuses to render a file, because a killed run could not be cleaned up.
+    pub(crate) fn new(base_dir: PathBuf, recovery: Option<RecoverySetup>) -> Result<Self> {
         let base_dir = base_dir.canonicalize().with_context(|| {
             format!(
                 "Failed to canonicalize sealed file base directory {}",
@@ -313,6 +436,11 @@ impl SealedFileManager {
         })?;
         FileStorage::refuse_exposed_base(&base_dir)?;
         FileStorage::sweep_partials(&base_dir)?;
+        if let Some(setup) = &recovery {
+            // A run that was killed left its files behind. Undo them before anything
+            // here can take one for a file the user owns.
+            SealedFileRestorer::recover_stale(setup.directory());
+        }
 
         Ok(Self {
             base_dir,
@@ -320,6 +448,7 @@ impl SealedFileManager {
                 actions: Arc::new(Mutex::new(Vec::new())),
                 lifecycle: Arc::new(Mutex::new(LifecycleState::Active)),
                 created_directories: Arc::new(Mutex::new(Vec::new())),
+                recovery: Arc::new(Mutex::new(CrashRecovery::new(recovery))),
             },
         })
     }
@@ -327,6 +456,27 @@ impl SealedFileManager {
     #[cfg(test)]
     fn restorer(&self) -> SealedFileRestorer {
         self.restorer.clone()
+    }
+
+    /// Tell the cleanup guard which command to stop if secenv dies. `None` clears it.
+    pub(crate) fn watch_command(&self, target: Option<CommandTarget>) -> Result<()> {
+        self.restorer.watch_command(target)
+    }
+
+    /// Drop this manager the way a killed process would: nothing is undone and the
+    /// crash journal stays behind without a holder.
+    #[cfg(test)]
+    fn abandon(self) {
+        self.restorer
+            .actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.restorer
+            .recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abandon();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -419,18 +569,15 @@ impl SealedFileManager {
             } else {
                 ReplaceMode::Create
             };
-            let write_result = FileStorage::write_atomic(&path, contents.as_bytes(), None, replace_mode)
-                .with_context(|| format!("Failed to write temporary file '{}'", path.display()));
-            if let Ok(identity) = &write_result {
-                if let Err(error) = self.restorer.note_written(&path, *identity) {
-                    let _ = FileStorage::scrub_and_remove(&path);
-                    return Err(error);
-                }
+            match FileStorage::write_atomic(&path, contents.as_bytes(), None, replace_mode) {
+                | Ok(rendered) => self.restorer.note_written(&path, rendered),
+                | Err(error) => {
+                    if !exists {
+                        self.restorer.discard_remove(&path);
+                    }
+                    Err(error).with_context(|| format!("Failed to write temporary file '{}'", path.display()))
+                },
             }
-            if write_result.is_err() && !exists {
-                self.restorer.discard_remove(&path);
-            }
-            write_result.map(|_| ())
         })
     }
 
@@ -477,14 +624,13 @@ impl SealedFileManager {
             secret.seal_marker(plaintext, ssh_keys)
         })?;
         let rendered = Zeroizing::new(rendered);
-        let write_result = FileStorage::write_atomic(
+        FileStorage::write_atomic(
             &source_path,
             rendered.as_bytes(),
             Some(permissions),
             ReplaceMode::Overwrite,
         )
-        .with_context(|| format!("Failed to update sealed source '{}'", source_path.display()));
-        write_result?;
+        .with_context(|| format!("Failed to update sealed source '{}'", source_path.display()))?;
         Ok(marker)
     }
 
@@ -659,20 +805,12 @@ impl SealedFileManager {
                     path: file.path.clone(),
                     contents,
                     permissions,
-                    identity: None,
-                });
-                let write_result =
+                    rendered: None,
+                })?;
+                let rendered =
                     FileStorage::write_atomic(&file.path, decrypted.as_bytes(), None, ReplaceMode::Overwrite)
-                        .with_context(|| format!("Failed to replace sealed file '{}'", file.path.display()));
-                match write_result {
-                    | Ok(identity) => {
-                        if let Err(error) = self.restorer.note_written(&file.path, identity) {
-                            let _ = FileStorage::scrub_and_remove(&file.path);
-                            return Err(error);
-                        }
-                    },
-                    | Err(error) => return Err(error),
-                }
+                        .with_context(|| format!("Failed to replace sealed file '{}'", file.path.display()))?;
+                self.restorer.note_written(&file.path, rendered)?;
             }
 
             for (template, decrypted) in materialized_templates {
@@ -683,24 +821,20 @@ impl SealedFileManager {
                 } else {
                     ReplaceMode::Create
                 };
-                let write_result =
-                    FileStorage::write_atomic(&template.destination, decrypted.as_bytes(), None, replace_mode)
-                        .with_context(|| {
+                match FileStorage::write_atomic(&template.destination, decrypted.as_bytes(), None, replace_mode) {
+                    | Ok(rendered) => self.restorer.note_written(&template.destination, rendered)?,
+                    | Err(error) => {
+                        if !template.destination_exists {
+                            self.restorer.discard_remove(&template.destination);
+                        }
+                        return Err(error).with_context(|| {
                             format!(
                                 "Failed to write sealed template output '{}'",
                                 template.destination.display()
                             )
                         });
-                if let Ok(identity) = &write_result {
-                    if let Err(error) = self.restorer.note_written(&template.destination, *identity) {
-                        let _ = FileStorage::scrub_and_remove(&template.destination);
-                        return Err(error);
-                    }
+                    },
                 }
-                if write_result.is_err() && !template.destination_exists {
-                    self.restorer.discard_remove(&template.destination);
-                }
-                write_result?;
             }
 
             Ok(())
@@ -730,17 +864,13 @@ impl SealedFileManager {
                     path: path.to_path_buf(),
                     contents,
                     permissions,
-                    identity: None,
-                });
-                Ok(())
+                    rendered: None,
+                })
             },
-            | (false, Ok(false)) => {
-                self.restorer.push(CleanupAction::Remove {
-                    path: path.to_path_buf(),
-                    identity: None,
-                });
-                Ok(())
-            },
+            | (false, Ok(false)) => self.restorer.push(CleanupAction::Remove {
+                path: path.to_path_buf(),
+                rendered: None,
+            }),
             | _ => {
                 anyhow::bail!("Temporary output '{}' changed while preparing it", path.display())
             },
@@ -853,7 +983,7 @@ impl SealedFileManager {
 impl Drop for SealedFileManager {
     fn drop(&mut self) {
         if let Err(error) = self.restorer.restore_all() {
-            eprintln!("WARNING: {}", error);
+            HostProcess::report(format_args!("WARNING: {error:#}"));
         }
     }
 }
@@ -1171,12 +1301,15 @@ enum ReplaceMode {
 }
 
 impl FileStorage {
+    /// Write `contents` to `path` in one step. `restore_permissions` is `None` for a
+    /// secret, which is then mode 0600. The returned descriptor is the file at the
+    /// path.
     fn write_atomic(
         path: &Path,
         contents: &[u8],
         restore_permissions: Option<Permissions>,
         replace_mode: ReplaceMode,
-    ) -> Result<FileIdentity> {
+    ) -> Result<File> {
         let parent = path
             .parent()
             .with_context(|| format!("Path '{}' has no parent directory", path.display()))?;
@@ -1205,117 +1338,178 @@ impl FileStorage {
         temporary
             .sync_all()
             .with_context(|| format!("Failed to sync temporary file for '{}'", path.display()))?;
-        let identity = temporary.identity()?;
-        temporary
+        let file = temporary
             .persist(path, replace_mode)
             .with_context(|| format!("Failed to atomically replace '{}'", path.display()))?;
-        if restore_permissions.is_none() {
-            if let Err(error) = Self::lock_down_path(path) {
-                let _ = Self::scrub_and_remove(path);
-                return Err(error);
-            }
+        // The name exists now. A failure from here on must not leave a secret behind it.
+        let secured = match &restore_permissions {
+            | None => Self::lock_down_path(path),
+            | Some(_) => Ok(()),
         }
-        Self::sync_directory(parent)?;
-        Ok(identity)
+        .and_then(|()| Self::sync_directory(parent));
+        if let Err(error) = secured {
+            if restore_permissions.is_none() {
+                let _ = Self::scrub_and_remove(path);
+            }
+            return Err(error);
+        }
+        Ok(file)
     }
 
-    fn restore_plaintext(
+    /// Put the original contents back at `path`.
+    ///
+    /// If the path still names the file this run rendered, that inode is overwritten
+    /// in place. Otherwise the rendered inode is scrubbed where it is, the original
+    /// is written to the path, and what the path held in between is scrubbed too.
+    fn restore_original(
         path: &Path,
         contents: &[u8],
         permissions: &Permissions,
-        identity: Option<FileIdentity>,
+        rendered: Option<&mut File>,
     ) -> Result<()> {
-        if let Some(identity) = identity {
-            match Self::open_matching(path, identity) {
-                | Ok(Some(mut file)) => {
-                    Self::overwrite_file(&mut file, contents)?;
-                    file.set_permissions(permissions.clone())
-                        .with_context(|| format!("Failed to restore permissions on '{}'", path.display()))?;
-                    file.sync_all()
-                        .with_context(|| format!("Failed to sync restored file '{}'", path.display()))?;
-                    if let Some(parent) = path.parent() {
-                        Self::sync_directory(parent)?;
-                    }
-                    return Ok(());
-                },
-                | Ok(None) => {
-                    Self::write_atomic(path, contents, Some(permissions.clone()), ReplaceMode::Overwrite)?;
-                    anyhow::bail!(
-                        "Secret file '{}' was replaced while the command ran. The path was restored, but the previous \
-                         plaintext inode may still exist.",
-                        path.display()
-                    );
-                },
-                | Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                | Err(error) => {
-                    return Err(error).with_context(|| format!("Failed to open secret file '{}'", path.display()));
-                },
-            }
-        }
+        // A failed scrub of the rendered inode is reported last. The path is put
+        // right first.
+        let (replaced, scrubbed) = match rendered {
+            | Some(file) if Self::is_at(path, file) => {
+                Self::overwrite_file(file, contents)?;
+                file.set_permissions(permissions.clone())
+                    .with_context(|| format!("Failed to restore permissions on '{}'", path.display()))?;
+                file.sync_all()
+                    .with_context(|| format!("Failed to sync restored file '{}'", path.display()))?;
+                if let Some(parent) = path.parent() {
+                    Self::sync_directory(parent)?;
+                }
+                return Ok(());
+            },
+            | Some(file) => (true, Self::scrub_rendered(file, path)),
+            | None => (false, Ok(())),
+        };
+        // Keep a descriptor of what the path holds now. It is scrubbed once the
+        // original is back, so the path never lacks its contents.
+        let displaced = Self::open_nofollow_write(path).ok();
         Self::write_atomic(path, contents, Some(permissions.clone()), ReplaceMode::Overwrite)?;
-        Ok(())
+        if let Some(mut displaced) = displaced {
+            Self::scrub(&mut displaced)
+                .with_context(|| format!("Failed to scrub the file that replaced '{}'", path.display()))?;
+        }
+        if replaced {
+            HostProcess::report(format_args!(
+                "WARNING: '{}' was replaced while the command ran. The original was restored.",
+                path.display()
+            ));
+        }
+        scrubbed
     }
 
-    fn remove_plaintext(path: &Path, identity: Option<FileIdentity>) -> Result<()> {
-        let Some(identity) = identity else {
-            return Ok(());
+    /// Remove a file this run rendered, and whatever replaced it at the path.
+    fn remove_rendered(path: &Path, rendered: Option<&mut File>) -> Result<()> {
+        // As above: the path is cleared even when the rendered inode resists.
+        let (replaced, scrubbed) = match rendered {
+            | Some(file) => {
+                let at_path = Self::is_at(path, file);
+                let scrubbed = Self::scrub_rendered(file, path);
+                if at_path {
+                    Self::unlink(path)?;
+                    return scrubbed;
+                }
+                (std::fs::symlink_metadata(path).is_ok(), scrubbed)
+            },
+            | None => (false, Ok(())),
         };
-        match Self::open_matching(path, identity) {
-            | Ok(Some(mut file)) => {
-                let length = file
-                    .metadata()
-                    .with_context(|| format!("Failed to inspect temporary file '{}'", path.display()))?
-                    .len();
-                Self::overwrite_zeros(&mut file, length)?;
-                file.sync_all()
-                    .with_context(|| format!("Failed to sync scrubbed file '{}'", path.display()))?;
-            },
-            | Ok(None) => {
-                anyhow::bail!(
-                    "Temporary file '{}' changed while the command ran and was left in place",
-                    path.display()
-                );
-            },
-            | Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            | Err(error) => {
-                return Err(error).with_context(|| format!("Failed to open temporary file '{}'", path.display()));
-            },
+        Self::scrub_and_remove(path)?;
+        if replaced {
+            HostProcess::report(format_args!(
+                "WARNING: '{}' was replaced while the command ran. The replacement was removed.",
+                path.display()
+            ));
         }
+        scrubbed
+    }
+
+    fn scrub_rendered(file: &mut File, path: &Path) -> Result<()> {
+        Self::scrub(file).with_context(|| format!("Failed to scrub the secret rendered at '{}'", path.display()))
+    }
+
+    /// Scrub and unlink whatever is at `path`. A symbolic link is unlinked, not
+    /// followed. A directory is refused.
+    fn scrub_and_remove(path: &Path) -> Result<()> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            | Ok(metadata) => metadata,
+            | Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            | Err(error) => return Err(error).with_context(|| format!("Failed to inspect '{}'", path.display())),
+        };
+        if metadata.is_dir() {
+            anyhow::bail!("'{}' is a directory and was left in place", path.display());
+        }
+        let scrubbed = if metadata.is_file() {
+            Self::open_nofollow_write(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut file| Self::scrub(&mut file))
+        } else {
+            Ok(())
+        };
+        Self::unlink(path)?;
+        scrubbed.with_context(|| format!("Removed '{}', but could not scrub it first", path.display()))
+    }
+
+    fn unlink(path: &Path) -> Result<()> {
         match std::fs::remove_file(path) {
             | Ok(()) => {},
             | Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            | Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to remove sealed template output {}", path.display()));
-            },
+            | Err(error) => return Err(error).with_context(|| format!("Failed to remove '{}'", path.display())),
         }
-        if let Some(parent) = path.parent() {
-            Self::sync_directory(parent)?;
+        match path.parent() {
+            | Some(parent) => Self::sync_directory(parent),
+            | None => Ok(()),
         }
-        Ok(())
     }
 
-    fn scrub_and_remove(path: &Path) -> Result<()> {
-        if let Ok(mut file) = Self::open_nofollow_write(path) {
-            let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-            let _ = Self::overwrite_zeros(&mut file, length);
-            let _ = file.sync_all();
-        }
-        match std::fs::remove_file(path) {
-            | Ok(()) | Err(_) => {},
-        }
-        if let Some(parent) = path.parent() {
-            let _ = Self::sync_directory(parent);
-        }
-        Ok(())
+    /// Overwrite the whole inode with zeros and flush it.
+    fn scrub(file: &mut File) -> Result<()> {
+        let length = file
+            .metadata()
+            .context("Failed to inspect a secret file before scrubbing")?
+            .len();
+        file.seek(SeekFrom::Start(0))
+            .context("Failed to rewind a secret file before scrubbing")?;
+        Self::overwrite_zeros(file, length)?;
+        file.sync_all().context("Failed to sync a scrubbed secret file")
     }
 
-    fn open_matching(path: &Path, identity: FileIdentity) -> std::io::Result<Option<File>> {
-        let file = Self::open_nofollow_write(path)?;
-        if FileIdentity::of_file(&file)? == identity {
-            Ok(Some(file))
-        } else {
-            Ok(None)
+    /// True when `path` names the inode behind `file`.
+    fn is_at(path: &Path, file: &File) -> bool {
+        match (std::fs::symlink_metadata(path), file.metadata()) {
+            | (Ok(at_path), Ok(rendered)) => FileIdentity::of(&at_path) == FileIdentity::of(&rendered),
+            | _ => false,
+        }
+    }
+
+    fn mode_of(permissions: &Permissions) -> u32 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.mode()
+        }
+        #[cfg(not(unix))]
+        {
+            u32::from(permissions.readonly())
+        }
+    }
+
+    fn permissions_of(path: &Path, mode: u32) -> Result<Permissions> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = path;
+            Ok(Permissions::from_mode(mode))
+        }
+        #[cfg(not(unix))]
+        {
+            let mut permissions = std::fs::metadata(path)
+                .with_context(|| format!("Failed to inspect '{}'", path.display()))?
+                .permissions();
+            permissions.set_readonly(mode != 0);
+            Ok(permissions)
         }
     }
 
@@ -1408,19 +1602,19 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of_file(file: &File) -> std::io::Result<Self> {
-        let _ = file;
+    fn of(metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = file.metadata()?;
-            Ok(Self {
+            Self {
                 device: metadata.dev(),
                 inode: metadata.ino(),
-            })
+            }
         }
         #[cfg(not(unix))]
-        Ok(Self {})
+        {
+            let _ = metadata;
+            Self {}
+        }
     }
 }
 
@@ -1466,82 +1660,49 @@ impl SecretTempFile {
     fn sync_all(&mut self) -> std::io::Result<()> {
         self.file_mut().sync_all()
     }
-}
 
-#[cfg(target_os = "linux")]
-impl SecretTempFile {
     fn file_mut(&mut self) -> &mut File {
         match self {
+            #[cfg(target_os = "linux")]
             | Self::Unlinked(file) => file,
             | Self::Named(file) => file.as_file_mut(),
         }
     }
 
-    fn identity(&self) -> std::io::Result<FileIdentity> {
+    /// Give the file its name. The returned descriptor is the file at `path`.
+    fn persist(self, path: &Path, replace_mode: ReplaceMode) -> Result<File> {
         match self {
-            | Self::Unlinked(file) => FileIdentity::of_file(file),
-            | Self::Named(file) => FileIdentity::of_file(file.as_file()),
+            #[cfg(target_os = "linux")]
+            | Self::Unlinked(file) => {
+                Self::persist_unlinked(&file, path, replace_mode)?;
+                Ok(file)
+            },
+            | Self::Named(file) => Self::persist_named(file, path, replace_mode),
         }
     }
 
-    fn persist(self, path: &Path, replace_mode: ReplaceMode) -> Result<()> {
-        match self {
-            | Self::Unlinked(file) => Self::persist_unlinked(&file, path, replace_mode),
-            | Self::Named(file) => persist_named(file, path, replace_mode),
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-impl SecretTempFile {
-    fn file_mut(&mut self) -> &mut File {
-        let Self::Named(file) = self;
-        file.as_file_mut()
-    }
-
-    fn identity(&self) -> std::io::Result<FileIdentity> {
-        let Self::Named(file) = self;
-        FileIdentity::of_file(file.as_file())
-    }
-
-    fn persist(self, path: &Path, replace_mode: ReplaceMode) -> Result<()> {
-        let Self::Named(file) = self;
-        Self::persist_named(file, path, replace_mode)
-    }
-}
-
-impl SecretTempFile {
-    fn persist_named(file: tempfile::NamedTempFile, path: &Path, replace_mode: ReplaceMode) -> Result<()> {
+    fn persist_named(file: tempfile::NamedTempFile, path: &Path, replace_mode: ReplaceMode) -> Result<File> {
         let persist_result = match replace_mode {
             | ReplaceMode::Create => file.persist_noclobber(path),
             | ReplaceMode::Overwrite => file.persist(path),
         };
         persist_result
-            .map(|_| ())
             .map_err(|error| error.error)
             .with_context(|| format!("Failed to replace '{}'", path.display()))
     }
 
+    /// An unnamed file in `parent`. `None` when the filesystem has no `O_TMPFILE`,
+    /// and a named temporary file is used instead.
     #[cfg(target_os = "linux")]
     fn open_tmpfile(parent: &Path) -> Option<File> {
         use std::os::unix::fs::OpenOptionsExt;
-        match OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_TMPFILE)
             .mode(0o600)
             .open(parent)
-        {
-            | Ok(file) => Some(file),
-            | Err(error)
-                if error.raw_os_error() == Some(libc::EOPNOTSUPP)
-                    || error.raw_os_error() == Some(libc::EINVAL)
-                    || error.raw_os_error() == Some(libc::EISDIR) =>
-            {
-                None
-            },
-            | Err(_) => None,
-        }
+            .ok()
     }
 
     #[cfg(target_os = "linux")]
@@ -1570,6 +1731,8 @@ impl SecretTempFile {
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        // SAFETY: both paths are NUL-terminated strings that outlive the call, and
+        // `linkat` does not keep them.
         let result = unsafe {
             libc::linkat(
                 libc::AT_FDCWD,
@@ -1690,6 +1853,13 @@ mod tests {
         crate::manifest::{EncodedValue, SealedSecret, SecretAllocation, SecretAllocationWrapper},
         std::{fs, os::unix::fs::PermissionsExt},
     };
+
+    /// A manager whose crash journals live inside `directory`. Two managers made
+    /// for one directory see each other's journals, as two runs of one user do.
+    fn manager_in(directory: &Path) -> Result<SealedFileManager> {
+        let recovery = RecoverySetup::without_guard(directory.join(".secenv-state"));
+        SealedFileManager::new(directory.to_path_buf(), Some(recovery))
+    }
 
     fn marker(value: &str) -> String {
         format!(
@@ -1947,7 +2117,7 @@ mod tests {
         #[cfg(unix)]
         let original_mode = fs::metadata(&in_place)?.permissions().mode() & 0o777;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let in_place_config = sealed_files(&[&in_place]);
         let templates = sealed_templates(&[(&output, &template)]);
         assert!(manager
@@ -1984,7 +2154,7 @@ mod tests {
         fs::write(&in_place, &original)?;
 
         {
-            let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+            let manager = manager_in(directory.path())?;
             let prepared = manager.prepare(&sealed_files(&[&in_place]), &HashMap::new(), &[], false)?;
             manager.apply(&prepared, fake_apply)?;
             assert_ne!(fs::read_to_string(&in_place)?, original);
@@ -2001,7 +2171,7 @@ mod tests {
         let existing = directory.path().join("existing.secret");
         fs::write(&existing, "original")?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         manager.write_generated(&created.display().to_string(), "created plaintext", false)?;
         manager.write_generated(&existing.display().to_string(), "replacement plaintext", true)?;
         assert_eq!(fs::read_to_string(&created)?, "created plaintext");
@@ -2019,7 +2189,7 @@ mod tests {
         let project = directory.path().join("project");
         fs::create_dir(&project)?;
         let manifest = crate::manifest::Manifest::example(project.join("secenv.conf"));
-        let manager = SealedFileManager::new(manifest.source_directory()?)?;
+        let manager = manager_in(&manifest.source_directory()?)?;
 
         let output = project.join("generated.secret");
         manager.write_generated("./generated.secret", "plaintext", false)?;
@@ -2041,7 +2211,7 @@ mod tests {
         )?;
         fs::write(&output, original_output)?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let templates = sealed_templates(&[(&output, &template)]);
         assert!(manager.prepare(&HashMap::new(), &templates, &[], false).is_err());
 
@@ -2062,7 +2232,7 @@ mod tests {
         let second_output = directory.path().join("second.json");
         fs::write(&source, serde_json::json!({ "token": marker("value") }).to_string())?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let templates = sealed_templates(&[(&first_output, &source), (&second_output, &source)]);
         assert!(manager.prepare(&HashMap::new(), &templates, &[], false).is_err());
         Ok(())
@@ -2079,7 +2249,7 @@ mod tests {
             files: sealed_files(&[&source]),
             templates: sealed_templates(&[(&output, &source)]),
         };
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let ssh_keys = SshKeyManager::default();
         let error = manager
             .seal_value(
@@ -2105,7 +2275,7 @@ mod tests {
         fs::write(&first, &first_original)?;
         fs::write(&second, &second_original)?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let files = sealed_files(&[&first, &second]);
         let prepared = manager.prepare(&files, &HashMap::new(), &[], false)?;
         let mut calls = 0;
@@ -2136,7 +2306,7 @@ mod tests {
         fs::write(&first, format!(r#"secret = "{}""#, marker("first")))?;
         fs::write(&second, format!(r#"secret = "{}""#, marker("second")))?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let files = sealed_files(&[&first, &second]);
         let prepared = manager.prepare(&files, &HashMap::new(), &[], false)?;
         let mut keys = Vec::new();
@@ -2172,7 +2342,7 @@ mod tests {
                 secret: remote_password_secret("password-key"),
             },
         );
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let prepared = manager.prepare(&files, &HashMap::new(), &[], false)?;
         let algorithms: Vec<_> = prepared
             .in_place
@@ -2197,7 +2367,7 @@ mod tests {
         let original = format!(r#"secret = "{}""#, marker("value"));
         fs::write(&in_place, &original)?;
 
-        let manager = Arc::new(SealedFileManager::new(directory.path().to_path_buf())?);
+        let manager = Arc::new(manager_in(directory.path())?);
         let files = sealed_files(&[&in_place]);
         let prepared = manager.prepare(&files, &HashMap::new(), &[], false)?;
         let (started_tx, started_rx) = mpsc::channel();
@@ -2239,7 +2409,7 @@ mod tests {
             serde_json::json!({ "token": marker("template") }).to_string(),
         )?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let templates = sealed_templates(&[(&output, &template)]);
         let prepared = manager.prepare(&HashMap::new(), &templates, &[], false)?;
         fs::write(&output, "created concurrently")?;
@@ -2258,7 +2428,7 @@ mod tests {
         let original = format!(r#"secret = "{}""#, marker("value"));
         fs::write(&in_place, &original)?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let files = sealed_files(&[&in_place]);
         let prepared = manager.prepare(&files, &HashMap::new(), &[], false)?;
         manager.restore_all()?;
@@ -2281,7 +2451,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let project = directory.path().join("project");
         fs::create_dir(&project)?;
-        let manager = SealedFileManager::new(project.clone())?;
+        let manager = manager_in(&project)?;
 
         let outside = directory.path().join("outside.json");
         fs::write(&outside, "{}\n")?;
@@ -2335,7 +2505,7 @@ mod tests {
         let source = directory.path().join("application.json");
         let original = serde_json::json!({ "token": marker("value") }).to_string();
         fs::write(&source, &original)?;
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let mut files = sealed_files(&[&source]);
         files.get_mut(&source.display().to_string()).unwrap().secret = SealedSecretWrapper {
             inner: SealedSecret::password(SecretAllocation::Literal(EncodedValue::Literal(
@@ -2385,7 +2555,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("application.json");
         fs::write(&source, serde_json::json!({ "token": marker("value") }).to_string())?;
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let files = sealed_files(&[&source]);
         let sealed = SealedFiles {
             files,
@@ -2414,7 +2584,7 @@ mod tests {
         fs::write(&in_place, format!(r#"secret = "{}""#, marker("value")))?;
         fs::hard_link(&in_place, &alias)?;
 
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         let files = sealed_files(&[&in_place]);
         let Err(error) = manager.prepare(&files, &HashMap::new(), &[], false) else {
             panic!("hard-linked sealed file was accepted");
@@ -2428,7 +2598,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let partial = directory.path().join(".secenv-partial-deadbeef");
         fs::write(&partial, "plaintext-secret")?;
-        let _manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let _manager = manager_in(directory.path())?;
         assert!(!partial.exists());
         Ok(())
     }
@@ -2440,7 +2610,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let output = directory.path().join("secret.txt");
-        let manager = SealedFileManager::new(directory.path().to_path_buf())?;
+        let manager = manager_in(directory.path())?;
         manager.write_generated(output.to_str().unwrap(), "plaintext-secret", false)?;
         let alias = directory.path().join("secret-alias.txt");
         fs::hard_link(&output, &alias)?;
@@ -2467,12 +2637,200 @@ mod tests {
         Ok(())
     }
 
+    fn holds(bytes: &[u8], secret: &str) -> bool {
+        bytes.windows(secret.len()).any(|window| window == secret.as_bytes())
+    }
+
+    fn read_through(mut file: fs::File) -> Result<Vec<u8>> {
+        use std::io::Read;
+
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// A tool that saves by rename puts a new inode at the path. Both inodes hold
+    /// the secret, and neither may survive.
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_removes_a_file_that_the_command_replaced() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("secret.txt");
+        let manager = manager_in(directory.path())?;
+        manager.write_generated(output.to_str().unwrap(), "plaintext-secret", false)?;
+
+        let first_inode = directory.path().join("first-inode.txt");
+        fs::hard_link(&output, &first_inode)?;
+        let copy = directory.path().join("copy.tmp");
+        fs::copy(&output, &copy)?;
+        let replacement = fs::File::open(&copy)?;
+        fs::rename(&copy, &output)?;
+
+        manager.restore_all()?;
+        assert!(!output.exists());
+        assert!(!holds(&fs::read(&first_inode)?, "plaintext-secret"));
+        assert!(!holds(&read_through(replacement)?, "plaintext-secret"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_scrubs_a_rendered_file_that_the_command_renamed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("secret.txt");
+        let moved = directory.path().join("moved.txt");
+        let manager = manager_in(directory.path())?;
+        manager.write_generated(output.to_str().unwrap(), "plaintext-secret", false)?;
+        fs::rename(&output, &moved)?;
+
+        manager.restore_all()?;
+        assert!(!output.exists());
+        assert!(!holds(&fs::read(&moved)?, "plaintext-secret"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_in_place_file_that_the_command_replaced_is_restored_and_scrubbed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let in_place = directory.path().join("application.conf");
+        let original = format!(r#"secret = "{}""#, marker("value"));
+        fs::write(&in_place, &original)?;
+
+        let manager = manager_in(directory.path())?;
+        let files = sealed_files(&[&in_place]);
+        let prepared = manager.prepare(&files, &HashMap::new(), &[], false)?;
+        manager.apply(&prepared, fake_apply)?;
+        assert!(fs::read_to_string(&in_place)?.contains("decrypted:value"));
+
+        let rendered = fs::File::open(&in_place)?;
+        let copy = directory.path().join("copy.tmp");
+        fs::copy(&in_place, &copy)?;
+        let replacement = fs::File::open(&copy)?;
+        fs::rename(&copy, &in_place)?;
+
+        manager.restore_all()?;
+        assert_eq!(fs::read_to_string(&in_place)?, original);
+        assert!(!holds(&read_through(rendered)?, "decrypted:value"));
+        assert!(!holds(&read_through(replacement)?, "decrypted:value"));
+        Ok(())
+    }
+
+    /// A killed run undoes nothing. The next run finds its journal and does.
+    #[test]
+    fn the_next_run_undoes_a_run_that_was_killed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let in_place = directory.path().join("application.conf");
+        let created = directory.path().join("nested/created.txt");
+        let existing = directory.path().join("existing.txt");
+        let original = format!(r#"secret = "{}""#, marker("value"));
+        fs::write(&in_place, &original)?;
+        fs::write(&existing, "original")?;
+
+        let killed = manager_in(directory.path())?;
+        let files = sealed_files(&[&in_place]);
+        let prepared = killed.prepare(&files, &HashMap::new(), &[], false)?;
+        killed.apply(&prepared, fake_apply)?;
+        killed.write_generated(&created.display().to_string(), "created plaintext", false)?;
+        killed.write_generated(&existing.display().to_string(), "replacement plaintext", true)?;
+        killed.abandon();
+        assert!(fs::read_to_string(&in_place)?.contains("decrypted:value"));
+        assert_eq!(fs::read_to_string(&created)?, "created plaintext");
+        assert_eq!(fs::read_to_string(&existing)?, "replacement plaintext");
+
+        let next = manager_in(directory.path())?;
+        assert_eq!(fs::read_to_string(&in_place)?, original);
+        assert!(!created.exists());
+        assert_eq!(fs::read_to_string(&existing)?, "original");
+        assert_eq!(fs::read_dir(directory.path().join(".secenv-state"))?.count(), 0);
+
+        // The leftover is gone, so it cannot be taken for a file the user owns.
+        next.write_generated(&created.display().to_string(), "created plaintext", false)?;
+        next.restore_all()?;
+        assert!(!created.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_undone_does_not_hold_up_the_others() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let stuck = directory.path().join("stuck.txt");
+        let other = directory.path().join("other.txt");
+        let first = manager_in(directory.path())?;
+        let second = manager_in(directory.path())?;
+        first.write_generated(stuck.to_str().unwrap(), "first secret", false)?;
+        second.write_generated(other.to_str().unwrap(), "second secret", false)?;
+        first.abandon();
+        second.abandon();
+        // A directory cannot be removed the way a file is.
+        fs::remove_file(&stuck)?;
+        fs::create_dir(&stuck)?;
+
+        let _next = manager_in(directory.path())?;
+        assert!(!other.exists(), "a journal behind the stuck one was not undone");
+        assert!(stuck.is_dir());
+        assert_eq!(fs::read_dir(directory.path().join(".secenv-state"))?.count(), 1);
+        Ok(())
+    }
+
+    /// The journal goes by path. It cannot follow a directory that was moved, and
+    /// it must not stay forever for one that was deleted.
+    #[test]
+    fn a_journal_for_a_directory_that_is_gone_is_given_up() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("nested/secret.txt");
+        let killed = manager_in(directory.path())?;
+        killed.write_generated(output.to_str().unwrap(), "plaintext-secret", false)?;
+        killed.abandon();
+        fs::remove_dir_all(directory.path().join("nested"))?;
+
+        let _next = manager_in(directory.path())?;
+        assert_eq!(fs::read_dir(directory.path().join(".secenv-state"))?.count(), 0);
+        Ok(())
+    }
+
+    /// With `--force`, a second run would take the first run's secret for the
+    /// original file and put it back at the end.
+    #[test]
+    fn a_path_that_another_run_rendered_is_refused() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("secret.txt");
+        let first = manager_in(directory.path())?;
+        first.write_generated(output.to_str().unwrap(), "first secret", false)?;
+
+        let second = manager_in(directory.path())?;
+        let error = second
+            .write_generated(output.to_str().unwrap(), "second secret", true)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("another secenv run"), "{error:#}");
+        second.restore_all()?;
+        assert_eq!(fs::read_to_string(&output)?, "first secret");
+
+        first.restore_all()?;
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn rendering_is_refused_without_a_state_directory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("secret.txt");
+        let manager = SealedFileManager::new(directory.path().to_path_buf(), None)?;
+        let error = manager
+            .write_generated(output.to_str().unwrap(), "plaintext-secret", false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("state directory"), "{error:#}");
+        assert!(!output.exists());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_a_world_writable_project_directory() -> Result<()> {
         let directory = tempfile::tempdir()?;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o777))?;
-        let Err(error) = SealedFileManager::new(directory.path().to_path_buf()) else {
+        let Err(error) = manager_in(directory.path()) else {
             panic!("world-writable project directory was accepted");
         };
         assert!(error.to_string().contains("world-writable"), "{error}");

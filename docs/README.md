@@ -373,11 +373,11 @@ The temporary files feature allows you to create files with sensitive content th
 
 1. **Definition**: Files are defined in the `profiles.<profile>.files` section of the config
 2. **Content types**: Files can contain plain text or SSH-encrypted `secure` content; inline `sealed` markers are reserved for profile environment variables
-3. **Creation**: Before running a command (or printing env vars), all files are created with their decrypted content
+3. **Creation**: Before the command runs, all files are created with their decrypted content. Printing exports does not create files
 4. **Directory creation**: Parent directories are automatically created if they don't exist
 5. **Conflict handling**: If a file already exists, the operation fails unless `--force` is used
-6. **Cleanup**: Created files are deleted; pre-existing files overwritten with `--force` are restored
-7. **Error handling**: Cleanup failures are reported as command failures and retried when the file manager is dropped
+6. **Cleanup**: Created files are deleted; pre-existing files overwritten with `--force` are restored. This also happens when the command is interrupted or `secenv` is killed. See [Cleanup and interrupted runs](#cleanup-and-interrupted-runs)
+7. **Error handling**: A cleanup failure is reported as a command failure. The cleanup is then tried again by the guard process and by the next run
 
 ### Example use case
 
@@ -586,10 +586,66 @@ Behavior and constraints:
 - Decrypted files use mode `0600` on Unix.
 - Template outputs are removed after execution. With `--force`, a pre-existing output is restored instead of deleted.
 - A template source may be configured for only one output because each output owns an independent key.
-- Restoration runs after successful commands, command failures, startup errors after replacement, timeout, Ctrl-C, SIGHUP, and SIGTERM. It cannot run after SIGKILL, a power loss, or an unrecoverable process crash, so in-place mode should only be used where that residual risk is acceptable. Cleanup overwrites the plaintext inode before unlinking it, so an open descriptor or hard link does not keep the secret. A crash can still leave a `.secenv-partial-*` file; the next `unlock` scrubs and removes those files in the project directory.
-- On timeout, Ctrl-C, SIGHUP, or SIGTERM, `secenv` signals the child process group, then restores or removes secret files. Termination failures are reported; a successfully terminated timed-out command exits with status 124 after cleanup.
-- Do not concurrently rename configured files or their parent directories while `secenv unlock` is active.
+- Restoration runs after successful commands, command failures, startup errors after replacement, timeout, Ctrl-C, Ctrl-\, SIGHUP, and SIGTERM. After SIGKILL or a crash of `secenv`, a guard process restores the files. After a power loss, the next run does. [Cleanup and interrupted runs](#cleanup-and-interrupted-runs) has the details and the limits. Cleanup overwrites the plaintext inode before unlinking it, so an open descriptor or hard link does not keep the secret. A crash can still leave a `.secenv-partial-*` file; the next `unlock` scrubs and removes those files in the project directory.
+- While an in-place file is unlocked, the work tree holds its plaintext. Do not commit during that time. The commit would keep the secret in the repository history, and `secenv` cannot undo that.
+- Do not rename the parent directories of configured files while `secenv unlock` is active. Cleanup goes by path.
 - Selecting a document with no valid marker is an error, as are malformed markers and failed decryptions.
+
+## Cleanup and interrupted runs
+
+This section applies to every file that `unlock` renders: temporary files, template outputs, and sealed files that are decrypted in place.
+
+Before `secenv` exits, it undoes each of these files. A file that `secenv` created is overwritten with zeros and removed. A file that it replaced gets its original contents back.
+
+### Signals and timeout
+
+Cleanup runs after the command exits, whatever its exit status. It also runs after a startup failure, a timeout, and SIGINT, SIGTERM, SIGHUP, or SIGQUIT.
+
+- On the first signal, `secenv` sends the same signal to the command. On a timeout it sends SIGTERM. It then waits for the command to exit.
+- If the command still runs 5 seconds later, `secenv` kills it. A second signal kills it at once.
+- `secenv` cleans up when the command is gone, and exits with 124 after a timeout or with 128 plus the signal number otherwise (130, 143, 129, 131).
+- If the command itself is ended by a signal, `secenv` exits with 128 plus that signal number.
+
+### The terminal
+
+With a controlling terminal, the command runs in the process group of `secenv`. It can read the terminal, and Ctrl-C, Ctrl-\ and Ctrl-Z work as they do without `secenv`:
+
+- The terminal sends Ctrl-C and Ctrl-\ to the command directly. `secenv` does not send them a second time. It waits for the command, cleans up, and exits with the command's status.
+- Ctrl-Z stops `secenv` and the command together, and `fg` continues both. The files stay rendered while the job is stopped.
+- A timeout, or a signal that is sent to `secenv` alone, reaches the command but not the processes that the command started. `timeout --foreground` has the same limit.
+
+Without a controlling terminal, as in CI or under a service manager, the command leads its own process group. `secenv` signals the whole group and, if necessary, kills it.
+
+### A command that replaces a rendered file
+
+Some tools save a file by writing a new one and renaming it over the old one. The path then holds a file that `secenv` did not write. `secenv` keeps the file it rendered open, so at cleanup it can:
+
+1. overwrite the file it rendered, wherever the command moved it,
+2. remove what is now at the configured path, or put the original back there, and
+3. print a warning that names the path.
+
+A copy that the command made under another name is not known to `secenv` and stays.
+
+### When secenv is killed
+
+A process cannot handle SIGKILL, a crash, or a power loss. For these cases `secenv` writes a crash journal before it renders the first file.
+
+- Journals are in `$XDG_STATE_HOME/secenv`, or in `~/.local/state/secenv` when `XDG_STATE_HOME` is not set to an absolute path. `secenv` sets that directory to mode `0700`. It is outside every project, so a repository cannot supply a journal.
+- A journal holds paths, and the previous contents of each file that was replaced: the sealed form of an in-place file, or your own file that `--force` replaced. It never holds a secret that `secenv` decrypted. It is deleted when cleanup is complete.
+- While files are rendered, a second `secenv` process, the guard, waits in the background. When `secenv` dies, the guard stops the command with SIGTERM, kills it after 5 seconds if necessary, and undoes the journal.
+- When the guard is gone as well, the next `secenv unlock` by the same user undoes the journal before it does anything else, and reports each path it cleaned up. This works from any directory and with any config.
+- A profile that renders files is refused when `secenv` finds no state directory. A profile without files needs none.
+- A path that the journal of another run names is refused, also with `--force`.
+
+### Limits
+
+- After a power loss, the plaintext stays on disk until that user runs `secenv unlock` again. The same is true when `secenv` and its guard are killed together, for example by `killall -9 secenv`, by a job runner that kills the whole process tree, or by a logout that ends the session.
+- Recovery needs the journal. In a container, the state directory is usually inside the container while the project is on a mount. If such a container is destroyed after a kill, the journal is lost and the file stays. Set `XDG_STATE_HOME` to storage that lives as long as the project does.
+- Recovery goes by path. If the project directory was moved before the next run, the file is not found, and `secenv` prints a warning that names the old path. If you changed a file after an interrupted run, recovery replaces it with the recorded original.
+- After a kill, a directory that `secenv` created for an output can stay behind, empty.
+- A commit that is made while an in-place file is unlocked keeps the plaintext in the repository history.
+- Software that copies files while the command runs, such as backup, sync, snapshot, and indexing tools, is outside the control of `secenv`.
+- Crash recovery exists on Unix only. On other platforms a profile that renders files is refused.
 
 ## Configuration reference (JSON/HOCON)
 
@@ -726,9 +782,10 @@ Options:
 ```
 
 Behavior:
-- Without `COMMAND`, prints POSIX `export KEY=VALUE` lines to stdout. If the profile defines temporary files, they are created and immediately cleaned up.
+- Without `COMMAND`, prints POSIX `export KEY=VALUE` lines to stdout.
 - With `COMMAND`, executes it with variables set and temporary files created. Files are automatically cleaned up after the command completes.
-- With `--timeout`, attempts to terminate and reap the immediate child after the given number of seconds, cleans up plaintext files, and exits 124 when termination and cleanup succeed.
+- With `--timeout`, sends the command SIGTERM after the given number of seconds, kills it if it still runs 5 seconds later, cleans up plaintext files, and exits 124 when cleanup succeeds.
+- On SIGINT, SIGTERM, SIGHUP, or SIGQUIT, passes the signal on to the command, kills the command if it still runs 5 seconds later, cleans up, and exits with 128 plus the signal number. See [Cleanup and interrupted runs](#cleanup-and-interrupted-runs).
 - By default the child, `gcloud`, and `aws` environments are cleared and only a small allowlist is kept (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, plus Windows equivalents). `env.inherit = true` keeps the full host environment. `env.keep` adds regular expressions that must match an entire variable name. Default cloud credential files under the home directory are still available. Other names, such as `AWS_PROFILE` or `HTTPS_PROXY`, need `env.keep` or `env.inherit`.
 - Printing exports does not render temporary or sealed files. Pass a command when the profile defines those files.
 - Environment variables configured as secret sources are removed from provider helpers and the child environment unless explicitly reintroduced through `env.vars` for the final child.
@@ -804,12 +861,16 @@ Notes:
 - "Profile '<name>' not found": Verify `profiles.<name>` exists in the config.
 - "Failed to parse HOCON config": Validate HOCON syntax and file path.
 - "File '<path>' already exists": A temporary file conflicts with an existing file. Use `--force` to replace it temporarily and restore it afterward.
+- "'<path>' is in use by another secenv run, or is waiting for that run's cleanup": Another `secenv unlock` has rendered this path, or an interrupted run could not be cleaned up. Wait for the other run. If there is none, read the warning that `secenv` prints at the start. It names the crash journal and the reason.
+- "Cannot render secret files, because a run that is killed could not be cleaned up": `secenv` found no place for its crash journal. Set `HOME` or `XDG_STATE_HOME` to an absolute path.
+- "cleaned up '<path>' after an interrupted run": An earlier run was killed. Its file at this path has now been removed or restored. No action is needed.
+- "Crash journal '<file>' is unreadable": Check the paths that the file names for leftover plaintext, then delete the file. Until then, `secenv` refuses to render files.
 - GCP access errors: Check `gcloud` authentication, project, permissions, and secret name.
 - SSH decryption errors: Ensure the private key is an OpenSSH `ssh-ed25519` or `ssh-rsa` key and corresponds to the age file. A passphrase-protected key prompts once; the passphrase is not stored in the config. Encrypted PEM keys are not supported. Convert one with `ssh-keygen -p -o -f <key>`.
 - Sealed value errors: Ensure each marker uses `ENC[SSH,<base64>]` or `ENC[ARGON2ID.XCHACHA20.POLY1305,<base64>]` and matches its file or profile-variable configuration.
 - System authentication errors: `auth.system` requires an interactive prompt for the current user. It cannot be skipped with a piped password. On macOS, enter that user's password in the system dialog when Touch ID is unavailable. On Linux, the `sudo` PAM stack must be installed and `/dev/tty` must be available.
 - Profile password errors: Generate the verifier with `secenv auth password` and quote it in HOCON. Pass the same password with `--password` or at the prompt. A password passed to a profile that does not set `auth.password` is rejected.
-- File cleanup errors: Cleanup failures are reported as command failures and retried when the file manager is dropped.
+- File cleanup errors: A cleanup failure is reported as a command failure. The crash journal stays, so the guard process and the next `secenv unlock` try again.
 
 ## Testing
 

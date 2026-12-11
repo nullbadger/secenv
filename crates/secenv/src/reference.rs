@@ -12,7 +12,7 @@ pub(crate) struct ReferenceBuilder;
 
 impl ReferenceBuilder {
     pub(crate) fn build_shell_completion(&self, outdir: &Path, shell: &Shell) -> Result<()> {
-        let mut app = ClapArgumentLoader::root_command();
+        let mut app = ClapArgumentLoader::public_command();
         clap_complete::generate_to(*shell, &mut app, env!("CARGO_PKG_NAME"), outdir)
             .with_context(|| format!("Failed to generate completion in '{}'", outdir.display()))?;
         Ok(())
@@ -42,7 +42,7 @@ impl ReferenceBuilder {
     }
 
     fn collect_commands(&self) -> Vec<(String, clap::Command)> {
-        let root = ClapArgumentLoader::root_command();
+        let root = ClapArgumentLoader::public_command();
         let mut pending = vec![(root.get_name().to_string(), root)];
         let mut commands = Vec::new();
         while let Some((name, command)) = pending.pop() {
@@ -73,6 +73,13 @@ mod tests {
         assert!(std::fs::metadata(directory.path().join("secenv-unlock.1"))?.len() > 0);
         let completion = std::fs::read_to_string(directory.path().join("secenv.bash"))?;
         assert!(completion.contains("secenv"), "{completion}");
+
+        // The command that secenv starts itself is not for users.
+        let internal = crate::recovery::CleanupGuard::SUBCOMMAND;
+        assert!(!completion.contains(internal), "{completion}");
+        assert!(!std::fs::read_to_string(directory.path().join("secenv.md"))?.contains(internal));
+        assert!(!directory.path().join(format!("secenv-{internal}.md")).exists());
+        assert!(!directory.path().join(format!("secenv-{internal}.1")).exists());
         Ok(())
     }
 }

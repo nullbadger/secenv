@@ -35,6 +35,88 @@ const CHILD_EXACT: &[&str] = &[
     "PATHEXT",
 ];
 
+/// A process id that is safe to signal. It is above 1, so a signal can never go to
+/// secenv's own group, to every process, or to init.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessId(i32);
+
+impl ProcessId {
+    fn new(id: u32) -> Option<Self> {
+        i32::try_from(id).ok().filter(|id| *id > 1).map(Self)
+    }
+
+    /// True when the process has exited and its parent has not collected it.
+    /// `kill` still finds such a process. A command is left in this state when
+    /// secenv is killed in a container whose first process does not reap.
+    ///
+    /// Only Linux reports the state. Elsewhere this is always false.
+    #[cfg(unix)]
+    fn is_unreaped(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            // The file reads `<id> (<name>) <state> ...`. The name can hold ") "
+            // itself, so the state is what follows the last one.
+            std::fs::read_to_string(format!("/proc/{}/stat", self.0)).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, state)| state.starts_with(['Z', 'X']))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
+/// The command secenv started: one process, or the process group it leads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommandTarget {
+    Process(ProcessId),
+    Group(ProcessId),
+}
+
+impl CommandTarget {
+    pub(crate) fn process(id: u32) -> Option<Self> {
+        ProcessId::new(id).map(Self::Process)
+    }
+
+    pub(crate) fn group(id: u32) -> Option<Self> {
+        ProcessId::new(id).map(Self::Group)
+    }
+
+    /// The process secenv started. A group is led by it.
+    #[cfg(unix)]
+    fn first_process(self) -> ProcessId {
+        match self {
+            | Self::Process(id) | Self::Group(id) => id,
+        }
+    }
+}
+
+impl std::fmt::Display for CommandTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            | Self::Process(ProcessId(id)) => write!(formatter, "process {id}"),
+            | Self::Group(ProcessId(id)) => write!(formatter, "group {id}"),
+        }
+    }
+}
+
+impl std::str::FromStr for CommandTarget {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let (kind, id) = text.split_once(' ').context("Expected '<kind> <id>'")?;
+        let id = id.parse::<u32>().context("Process id is not a number")?;
+        let target = match kind {
+            | "process" => Self::process(id),
+            | "group" => Self::group(id),
+            | _ => anyhow::bail!("Unknown command target kind '{kind}'"),
+        };
+        target.context("Process id is out of range")
+    }
+}
+
 /// Process-wide limits and signals. Core dumps are disabled before any secret is read.
 pub(crate) struct HostProcess;
 
@@ -42,21 +124,72 @@ impl HostProcess {
     /// Failure is ignored: some sandboxes reject `setrlimit`, and a dump is still worse than continuing.
     pub(crate) fn disable_core_dumps() {
         #[cfg(unix)]
-        unsafe {
+        {
             let limit = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            let _ = libc::setrlimit(libc::RLIMIT_CORE, &limit);
+            // SAFETY: `setrlimit` only reads the struct it is given, and `limit` outlives the call.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) };
         }
     }
 
-    /// `process_group(0)` makes the child's pid the group id.
-    #[cfg(unix)]
-    pub(crate) fn signal_group(pid: u32, signal: i32) {
-        unsafe {
-            libc::kill(-(pid as i32), signal);
+    /// Write one line to stderr.
+    ///
+    /// `eprintln!` panics when stderr cannot be written. That is the case after
+    /// the terminal was closed, and cleanup has to go on then. A line that cannot
+    /// be written is dropped.
+    pub(crate) fn report(line: std::fmt::Arguments<'_>) {
+        // The test harness captures the print macros only.
+        #[cfg(test)]
+        eprintln!("{line}");
+        #[cfg(not(test))]
+        {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
         }
+    }
+
+    /// Send `signal` to the target. False when the target no longer exists.
+    #[cfg(unix)]
+    pub(crate) fn signal(target: CommandTarget, signal: i32) -> bool {
+        let id = match target {
+            | CommandTarget::Process(ProcessId(id)) => id,
+            | CommandTarget::Group(ProcessId(id)) => -id,
+        };
+        // SAFETY: `kill` takes two integers and touches no memory of this process.
+        unsafe { libc::kill(id, signal) == 0 }
+    }
+
+    /// Ask the target to exit. Kill what is left of it after `grace`, or as soon
+    /// as the process secenv started has exited.
+    #[cfg(unix)]
+    pub(crate) fn stop(target: CommandTarget, grace: std::time::Duration) {
+        if !Self::signal(target, libc::SIGTERM) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            // Signal 0 delivers nothing. It only reports whether the target exists.
+            if !Self::signal(target, 0) {
+                return;
+            }
+            if target.first_process().is_unreaped() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Self::signal(target, libc::SIGKILL);
+    }
+
+    /// True when this process is in the foreground group of `terminal`. Only that
+    /// group receives the signals the keyboard generates.
+    #[cfg(unix)]
+    pub(crate) fn is_foreground(terminal: &std::fs::File) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `tcgetpgrp` reads the foreground group of a descriptor that `terminal` keeps
+        // open. `getpgrp` takes no arguments and cannot fail.
+        unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp() }
     }
 }
 
@@ -286,26 +419,27 @@ struct TrustedBinary {
 impl TrustedBinary {
     fn resolve(program: &str) -> Result<Self> {
         let search = std::env::var_os("PATH").context("PATH is not set; cannot locate a provider CLI")?;
+        let mut refused = None;
         for directory in std::env::split_paths(&search) {
             let candidate = directory.join(program);
             if !candidate.is_file() {
                 continue;
             }
-            if !Self::is_trusted(&candidate) {
-                continue;
-            }
             let path = candidate
                 .canonicalize()
                 .with_context(|| format!("Failed to canonicalize provider executable {}", candidate.display()))?;
-            if !Self::is_trusted(&path) {
-                continue;
+            if Self::is_trusted(&candidate) && Self::is_trusted(&path) {
+                return Ok(Self { path });
             }
-            return Ok(Self { path });
+            refused.get_or_insert(candidate);
         }
-        anyhow::bail!(
-            "Could not find a trusted '{program}' executable on PATH. Refusing to run a provider from a world-writable \
-             directory."
-        )
+        match refused {
+            | Some(candidate) => anyhow::bail!(
+                "Refusing to run '{}': the file or a directory above it is world-writable",
+                candidate.display()
+            ),
+            | None => anyhow::bail!("Could not find '{program}' on PATH"),
+        }
     }
 
     fn path(&self) -> &Path {
@@ -354,11 +488,13 @@ impl TrustedBinary {
         true
     }
 
+    /// A symbolic link is judged by its target. Linux reports every link as mode 0777, and
+    /// the directory that holds the link is checked on its own.
     fn is_world_writable(path: &Path) -> bool {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(path)
+            std::fs::metadata(path)
                 .map(|metadata| metadata.mode() & 0o002 != 0)
                 .unwrap_or(true)
         }
@@ -466,6 +602,63 @@ mod tests {
         std::fs::set_permissions(&exposed, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(TrustedBinary::is_world_writable(&exposed));
         assert!(!TrustedBinary::is_trusted(&exposed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_judged_by_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("aws-real");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = directory.path().join("aws");
+        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        assert!(!TrustedBinary::is_world_writable(&link));
+
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(TrustedBinary::is_world_writable(&link));
+        assert!(TrustedBinary::is_world_writable(&directory.path().join("missing")));
+    }
+
+    /// The test never collects its child before the end, as a first process that
+    /// does not reap never collects an orphan.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_does_not_wait_for_a_process_that_exited_unreaped() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let target = CommandTarget::process(child.id()).unwrap();
+        assert!(!target.first_process().is_unreaped());
+
+        let grace = std::time::Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        HostProcess::stop(target, grace);
+        assert!(started.elapsed() < grace, "waited for a process that had exited");
+        assert!(HostProcess::signal(target, 0), "`kill` no longer finds the process");
+        assert!(target.first_process().is_unreaped());
+
+        child.wait().unwrap();
+        assert!(!target.first_process().is_unreaped());
+    }
+
+    #[test]
+    fn command_targets_round_trip_and_reject_unsafe_ids() {
+        let group = CommandTarget::group(4242).unwrap();
+        assert_eq!(group.to_string(), "group 4242");
+        assert_eq!("group 4242".parse::<CommandTarget>().unwrap(), group);
+        assert_eq!(
+            "process 77".parse::<CommandTarget>().unwrap(),
+            CommandTarget::process(77).unwrap()
+        );
+
+        // 0 would address secenv's own group, 1 is init, and a negative id is a group.
+        assert!(CommandTarget::process(0).is_none());
+        assert!(CommandTarget::group(1).is_none());
+        assert!(CommandTarget::process(u32::MAX).is_none());
+        for invalid in ["none", "group 0", "process -5", "thread 9", "group"] {
+            assert!(invalid.parse::<CommandTarget>().is_err(), "{invalid}");
+        }
     }
 
     #[cfg(all(test, unix))]

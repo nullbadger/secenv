@@ -1,6 +1,8 @@
 //! End-to-end checks against the built secenv binary. These cover the paths a
 //! user actually runs: seal, unlock, restore, and refusal to leak key material.
 
+#[cfg(unix)]
+use crate::process::{CommandTarget, HostProcess};
 use {
     crate::{auth::ProfilePasswordVerifier, ssh::SshKeyManager},
     std::{
@@ -37,12 +39,52 @@ impl Cli {
         path
     }
 
-    fn run(directory: &Path, args: &[&str]) -> Output {
-        Command::new(Self::binary())
-            .args(args)
+    /// secenv in `directory`, with its crash journals kept inside `directory`.
+    ///
+    /// It gets its own process group. When the tests are started from a terminal,
+    /// that keeps the run out of the terminal's foreground group, so a signal sent
+    /// by a test is the only one the run sees.
+    fn command(directory: &Path) -> Command {
+        let mut command = Command::new(Self::binary());
+        command
             .current_dir(directory)
+            .env("XDG_STATE_HOME", Self::state_directory(directory));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command
+    }
+
+    fn state_directory(directory: &Path) -> PathBuf {
+        directory.join(".state")
+    }
+
+    /// The number of crash journals that runs in `directory` have left.
+    fn journals(directory: &Path) -> usize {
+        fs::read_dir(Self::state_directory(directory).join("secenv"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    fn run(directory: &Path, args: &[&str]) -> Output {
+        Self::command(directory)
+            .args(args)
             .output()
             .expect("failed to run secenv")
+    }
+
+    /// Poll until `done` holds. False when it still does not after ten seconds.
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done()
     }
 
     fn write_config(directory: &Path, body: &str) -> PathBuf {
@@ -156,10 +198,9 @@ fn seal_and_unlock_round_trip_ssh_and_do_not_leak_the_key_to_the_child() {
             "#
         ),
     );
-    let printed = Command::new(Cli::binary())
+    let printed = Cli::command(directory.path())
         .args(["unlock", "--config", unlocking.to_str().unwrap(), "--profile", "local"])
         .env("SECENV_CLI_SSH_KEY", &private_key)
-        .current_dir(directory.path())
         .output()
         .unwrap();
     Cli::assert_success(&printed);
@@ -167,7 +208,7 @@ fn seal_and_unlock_round_trip_ssh_and_do_not_leak_the_key_to_the_child() {
     assert!(stdout.contains("export 'TOKEN'='database-password'\n"), "{stdout}");
     assert!(stdout.contains("export 'QUOTED'='it'\\''s $(id)'\n"), "{stdout}");
 
-    let child = Command::new(Cli::binary())
+    let child = Cli::command(directory.path())
         .args([
             "unlock",
             "--config",
@@ -181,7 +222,6 @@ fn seal_and_unlock_round_trip_ssh_and_do_not_leak_the_key_to_the_child() {
         ])
         .env("SECENV_CLI_SSH_KEY", &private_key)
         .env_remove("TOKEN")
-        .current_dir(directory.path())
         .output()
         .unwrap();
     Cli::assert_success(&child);
@@ -294,9 +334,8 @@ fn passphrase_protected_key_fails_closed_without_a_terminal() {
         ),
     );
 
-    let mut child = Command::new(Cli::binary())
+    let mut child = Cli::command(directory.path())
         .args(["unlock", "--config", unlocking.to_str().unwrap(), "--profile", "local"])
-        .current_dir(directory.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -549,12 +588,272 @@ fn temporary_file_is_private_and_removed_after_the_command() {
             "--",
             "sh",
             "-c",
-            "[ \"$(stat -f %Lp ./secret.txt 2>/dev/null || stat -c %a ./secret.txt)\" = 600 ] && grep -q hidden \
-         ./secret.txt",
+            // `ls -l` prints the mode the same way everywhere. `stat` does not.
+            "[ \"$(ls -l ./secret.txt | cut -c1-10)\" = '-rw-------' ] && grep -q hidden ./secret.txt",
         ],
     );
     Cli::assert_success(&output);
     assert!(!directory.path().join("secret.txt").exists());
+}
+
+/// A profile with one generated file and one in-place sealed file, and a command
+/// that stays alive.
+#[cfg(unix)]
+struct LongRun {
+    directory: tempfile::TempDir,
+    sealed: String,
+    secenv: std::process::Child,
+    /// Gets a message once secenv and the command have closed their output.
+    output_closed: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(unix)]
+impl LongRun {
+    fn start() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Cli::write_config(
+            directory.path(),
+            r#"
+            version = "0.0.0"
+            profiles.local.files {
+              "./secret.txt" {
+                plain.literal = "hidden"
+              }
+            }
+            profiles.local.sealed.files {
+              "./application.json" {
+                secret.argon2id.xchacha20.poly1305.literal.literal = "local-passphrase"
+              }
+            }
+            "#,
+        );
+        let config = config.to_str().unwrap();
+        fs::write(
+            directory.path().join("application.json"),
+            "{\n  \"password\": \"plaintext\"\n}\n",
+        )
+        .unwrap();
+        Cli::assert_success(&Cli::run(
+            directory.path(),
+            &[
+                "seal",
+                "--config",
+                config,
+                "--profile",
+                "local",
+                "--for",
+                "./application.json",
+                "--path",
+                "/password",
+            ],
+        ));
+        let sealed = fs::read_to_string(directory.path().join("application.json")).unwrap();
+        assert!(sealed.contains("ENC[") && !sealed.contains("plaintext"), "{sealed}");
+
+        let mut secenv = Cli::command(directory.path())
+            .args(["unlock", "--config", config, "--profile", "local", "--"])
+            .args(["sh", "-c", "touch command.started; exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = secenv.stdout.take().unwrap();
+        let (closed, output_closed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut output, &mut std::io::sink());
+            let _ = closed.send(());
+        });
+        let run = Self {
+            directory,
+            sealed,
+            secenv,
+            output_closed,
+        };
+        assert!(
+            Cli::eventually(|| run.path("command.started").exists() && run.is_rendered()),
+            "the secret files were not rendered"
+        );
+        run
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+
+    fn is_rendered(&self) -> bool {
+        self.path("secret.txt").exists()
+            && fs::read_to_string(self.path("application.json")).is_ok_and(|document| document.contains("plaintext"))
+    }
+
+    fn is_cleaned_up(&self) -> bool {
+        !self.path("secret.txt").exists()
+            && fs::read_to_string(self.path("application.json")).is_ok_and(|document| document == self.sealed)
+    }
+
+    /// True once secenv and the command are both gone. False when one of them
+    /// still holds the output after ten seconds.
+    ///
+    /// The pipe is used because `kill -0` still finds a process that exited and
+    /// was not reaped. A killed secenv leaves the command in that state in a
+    /// container whose first process does not reap.
+    fn command_has_exited(&self) -> bool {
+        self.output_closed.recv_timeout(Duration::from_secs(10)).is_ok()
+    }
+
+    fn journals(&self) -> usize {
+        Cli::journals(self.directory.path())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LongRun {
+    /// A failed assertion must not leave the run behind.
+    fn drop(&mut self) {
+        let _ = self.secenv.kill();
+        let _ = self.secenv.wait();
+    }
+}
+
+/// SIGKILL cannot be handled. The guard process sees secenv go and does the
+/// cleanup in its place.
+#[cfg(unix)]
+#[test]
+fn a_killed_run_is_cleaned_up_by_its_guard() {
+    let mut run = LongRun::start();
+    assert_eq!(run.journals(), 1);
+
+    run.secenv.kill().unwrap();
+    run.secenv.wait().unwrap();
+
+    assert!(run.command_has_exited(), "the command was left running");
+    assert!(
+        Cli::eventually(|| run.is_cleaned_up()),
+        "the secret files stayed on disk"
+    );
+    assert!(
+        Cli::eventually(|| run.journals() == 0),
+        "the crash journal was not removed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigquit_stops_the_command_and_cleans_up() {
+    let mut run = LongRun::start();
+
+    let secenv = CommandTarget::process(run.secenv.id()).unwrap();
+    assert!(HostProcess::signal(secenv, libc::SIGQUIT));
+    let status = run.secenv.wait().unwrap();
+
+    assert_eq!(status.code(), Some(131));
+    assert!(run.is_cleaned_up(), "the secret files stayed on disk");
+    assert!(run.command_has_exited(), "the command was left running");
+    assert_eq!(run.journals(), 0);
+}
+
+/// stderr is gone once the terminal was closed. The notice about a replaced file
+/// cannot be written then, and the cleanup has to finish all the same.
+#[cfg(unix)]
+#[test]
+fn cleanup_does_not_need_a_writable_stderr() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = Cli::write_config(
+        directory.path(),
+        r#"
+        version = "0.0.0"
+        profiles.local.files {
+          "./secret.txt" {
+            plain.literal = "hidden"
+          }
+        }
+        "#,
+    );
+    let mut secenv = Cli::command(directory.path())
+        .args([
+            "unlock",
+            "--config",
+            config.to_str().unwrap(),
+            "--profile",
+            "local",
+            "--",
+        ])
+        .args(["sh", "-c", "cp secret.txt copy && mv copy secret.txt"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Nobody reads this pipe, so every write to it fails.
+    drop(secenv.stderr.take());
+    let status = secenv.wait().unwrap();
+
+    assert!(status.success(), "{status}");
+    assert!(
+        !directory.path().join("secret.txt").exists(),
+        "the replaced secret file stayed on disk"
+    );
+    assert_eq!(Cli::journals(directory.path()), 0);
+}
+
+/// A command that prompts has to be able to read the terminal it runs on.
+#[cfg(unix)]
+#[test]
+fn a_command_can_read_the_terminal() {
+    use std::io::{Read, Write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = Cli::write_config(
+        directory.path(),
+        r#"
+        version = "0.0.0"
+        profiles.local.env.vars.APP.plain.literal = "demo"
+        "#,
+    );
+    let binary = Cli::binary();
+    let prompt = "read answer; echo \"got:$answer\"";
+
+    // `script` gives the run a terminal of its own, with secenv in the foreground.
+    let mut script = Command::new("script");
+    if cfg!(target_os = "linux") {
+        script.arg("-qec").arg(format!(
+            "'{}' unlock --config '{}' --profile local --timeout 20 -- sh -c '{prompt}'",
+            binary.display(),
+            config.display()
+        ));
+        script.arg("/dev/null");
+    } else {
+        script.args(["-q", "/dev/null"]).arg(&binary);
+        script.args(["unlock", "--config", config.to_str().unwrap(), "--profile", "local"]);
+        script.args(["--timeout", "20", "--", "sh", "-c", prompt]);
+    }
+    let spawned = script
+        .current_dir(directory.path())
+        .env("XDG_STATE_HOME", Cli::state_directory(directory.path()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut script) = spawned else {
+        eprintln!("skipped: `script` is not installed");
+        return;
+    };
+
+    // The pipe stays open, so `script` does not hang up before the command answers.
+    let mut keyboard = script.stdin.take().unwrap();
+    keyboard.write_all(b"hello\n").unwrap();
+    let mut screen = script.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = screen.read_to_end(&mut output);
+        String::from_utf8_lossy(&output).into_owned()
+    });
+    let finished = Cli::eventually(|| script.try_wait().unwrap().is_some());
+    if !finished {
+        let _ = script.kill();
+    }
+    drop(keyboard);
+    let output = reader.join().unwrap();
+    assert!(finished, "the command could not read the terminal: {output}");
+    assert!(output.contains("got:hello"), "{output}");
 }
 
 #[test]

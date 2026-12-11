@@ -82,6 +82,11 @@ pub(crate) enum Command {
     },
     /// Print an Argon2id verifier for `profiles.<name>.auth.password`.
     AuthPassword,
+    /// Internal. secenv starts this as a second process. It undoes `journal` if
+    /// the first process is killed.
+    CleanupGuard {
+        journal: PathBuf,
+    },
 }
 
 impl Command {
@@ -155,7 +160,25 @@ impl ClapArgumentLoader {
         }
     }
 
+    /// Every command, with the one that secenv starts itself. Arguments are parsed
+    /// with this.
     pub(crate) fn root_command() -> clap::Command {
+        Self::public_command().subcommand(
+            clap::Command::new(crate::recovery::CleanupGuard::SUBCOMMAND)
+                .about("Internal. Finishes the cleanup of a secenv process that was killed.")
+                .hide(true)
+                .arg(
+                    clap::Arg::new("journal")
+                        .long("journal")
+                        .required(true)
+                        .value_parser(clap::value_parser!(PathBuf)),
+                ),
+        )
+    }
+
+    /// The commands a user runs. The manual and the shell completions describe
+    /// these, so they never offer the internal one.
+    pub(crate) fn public_command() -> clap::Command {
         clap::Command::new(env!("CARGO_PKG_NAME"))
             .version(env!("CARGO_PKG_VERSION"))
             .about(env!("CARGO_PKG_DESCRIPTION"))
@@ -419,6 +442,13 @@ impl ClapArgumentLoader {
                 Command::AuthPassword
             } else {
                 anyhow::bail!("unknown auth command")
+            }
+        } else if let Some(subc) = command.subcommand_matches(crate::recovery::CleanupGuard::SUBCOMMAND) {
+            Command::CleanupGuard {
+                journal: subc
+                    .get_one::<PathBuf>("journal")
+                    .context("Missing journal path")?
+                    .clone(),
             }
         } else if let Some(subc) = command.subcommand_matches("init") {
             let config_path = Self::get_absolute_path(subc, "path")?;
