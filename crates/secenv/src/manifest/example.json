@@ -1,0 +1,56 @@
+{
+  "version": "@VERSION@",
+  "profiles": {
+    "default": {
+      "files": {
+        "./config.json": {
+          "plain": { "literal": "{\"key\": \"value\"}" }
+        },
+        "./credentials.key": {
+          "secure": {
+            "secret": { "ssh": { "file": "/path/to/id_ed25519" } },
+            "value": { "literal": "-----BEGIN AGE ENCRYPTED FILE-----..." }
+          }
+        },
+        "./aws-certificate.pem": {
+          "aws": { "secret": "my-app/certificates/tls-cert", "region": "us-east-1" }
+        },
+        "./gcs-certificate.pem": {
+          "gcs": { "secret": "projects/myproject/secrets/tls-cert", "version": "latest" }
+        }
+      },
+      "env": {
+        "keep": ["^PATH$", "^LC_.*"],
+        "vars": {
+          "APP_NAME": {
+            "plain": { "literal": "myapp" }
+          },
+          "DB_HOST_EXAMPLE": {
+            "plain": { "base64": "bG9jYWxob3N0" }
+          },
+          "SECRET_TOKEN_EXAMPLE": {
+            "secure": {
+              "secret": { "ssh": { "file": "/path/to/id_ed25519" } },
+              "value": { "literal": "-----BEGIN AGE ENCRYPTED FILE-----..." }
+            }
+          },
+          "API_KEY_EXAMPLE": {
+            "secure": {
+              "secret": {
+                "ssh": {
+                  "gcp": { "secret": "projects/myproject/secrets/my-ssh-key", "version": "latest" }
+                }
+              },
+              "value": { "base64": "YWdlLWVuY3J5cHRpb24ub3JnL3YxCg==" }
+            }
+          }
+        },
+        "from": [
+          {
+            "gcs": { "secret": "projects/myproject/secrets/my-gcs-secret", "version": "latest" }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+/* Keep comparison tables and long Rust identifiers legible in both themes. */
+:root { --content-max-width: 1000px; }
+main > p, main > ul, main > ol { max-width: 80ch; }
+main table { display: block; overflow-x: auto; margin: 1rem 0 2rem; }
+main :is(th, td) { text-align: left; vertical-align: top; }
+main :is(th, td):first-child { min-width: 7ch; }
+main td { overflow-wrap: anywhere; }
+main td > code { white-space: normal; }
+main tr:has(:target) { outline: 2px solid var(--links); outline-offset: -2px; }
+main :target { scroll-margin-top: 5rem; }

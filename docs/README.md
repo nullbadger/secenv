@@ -1,6 +1,20 @@
 # secenv
 
-Secure, profile-based environment variable management with HOCON configuration, SSH-key encryption, and optional cloud secret-manager integration for retrieving SSH keys.
+secenv gives a command the variables and files defined by a profile. It can decrypt values locally or fetch them through a cloud CLI. After the command exits, secenv tries to remove generated files and restore replaced ones.
+
+**Trust the checkout as you would a build script.** Review config changes, key sources, the command, and any referenced files before unlocking. A profile can change `PATH`, load native code, or write configuration that other tools use. Keep production keys out of untrusted branch builds and unattended agent sessions.
+
+## Handbook
+
+| I want to… | Start here |
+|---|---|
+| Run a command | [Quick start](#quick-start) · [Configuration](#configuration-reference-jsonhocon) · [CLI reference](#cli-reference) |
+| Handle a failed cleanup or old provider logs | [Operating safely](operations.md) |
+| Understand the design | [Execution model](architecture/runtime.md) · [Data flows](architecture/flows.md) · [Decisions](decisions/index.md) |
+| Assess a deployment | [Threat model](THREAT_MODEL.md) · [Assumptions](architecture/assumptions.md) · [Current practice](architecture/practice.md) |
+| Check a security claim | [Finding register](assurance/findings.md) · [Evidence](assurance/evidence.md) · [Release gates](security/verification.md) |
+
+From the repository root, run `mdbook serve docs --open` to read the complete handbook locally. See [Maintaining this handbook](maintaining.md) for build and review instructions.
 
 ## Features
 
@@ -11,16 +25,15 @@ Secure, profile-based environment variable management with HOCON configuration, 
 - 📄 **Temporary files**: Create temporary files with plain or encrypted content that are automatically cleaned up after command execution
 - **Sealed HOCON/JSON**: Decrypt marked scalar values in place or render them from templates for the command lifetime
 - 🧪 **Docs & tooling**: Built-in manual and shell completion generators
-- ⚡ **Fast & safe**: Rust-based CLI
 
 ## Installation
 
 ### From source
 
 ```bash
-git clone https://github.com/cchexcode/secenv
+git clone https://github.com/nullbadger/secenv
 cd secenv
-cargo build --release
+cargo build --locked --release
 ```
 
 The binary will be at `target/release/secenv`.
@@ -57,12 +70,16 @@ profiles.default {
   # and automatically cleaned up afterwards
   files {
     # Plain file example
-    # "./config.json".plain.literal = '{"key": "value"}'
-    
+    # "./config.json" {
+    #   plain.literal = "{\"key\": \"value\"}"
+    # }
+
     # Secure file with SSH-encrypted content (an age file)
-    # "./credentials.key".secure {
-    #   secret.ssh.file = "/path/to/id_ed25519"
-    #   value.base64 = "<base64-encoded age file>"
+    # "./credentials.key" {
+    #   secure {
+    #     secret.ssh.file = "/path/to/id_ed25519"
+    #     value.base64 = "<base64 of the binary age file>"
+    #   }
     # }
   }
 
@@ -71,9 +88,11 @@ profiles.default {
     # LOGNAME, LANG, LC_*, TERM, TMPDIR, and the Windows equivalents). There is
     # no separate cloud-variable list. Secret-source variables are never inherited.
     # inherit = true  # opt in to the full host environment
-    # keep adds names that must match the whole variable. Patterns are regular
-    # expressions, but a match must cover the entire name.
-    # keep = ["^AWS_", "^SSH_AUTH_SOCK$"]
+    # keep adds names to the allowlist. Each pattern is a regular expression
+    # that has to match the whole name, so "AWS_" keeps a variable of exactly
+    # that name and "AWS_.*" keeps every variable that starts with it.
+    # keep = ["AWS_.*", "SSH_AUTH_SOCK"]
+    # With inherit = true, keep must be empty or absent.
 
     vars {
       # Plain inline values
@@ -85,7 +104,12 @@ profiles.default {
       # is used for encryption.
       SECRET_TOKEN.secure {
         secret.ssh.file = "/path/to/id_ed25519"
-        value.base64 = "<base64-encoded age file>"
+        value.literal = """
+        -----BEGIN AGE ENCRYPTED FILE-----
+        ...
+        -----END AGE ENCRYPTED FILE-----
+        """
+        # or: value.base64 = "<base64 of the binary age file>"
       }
 
       # The same private key can be loaded from GCP Secret Manager.
@@ -102,10 +126,12 @@ profiles.default {
         """
       }
 
-      # Sealed marker using the same algorithms and key sources as sealed files
+      # Sealed marker using the same algorithms and key sources as sealed files.
+      # The value is empty until `secenv seal --env-var DATABASE_PASSWORD` has
+      # printed the marker to paste here.
       DATABASE_PASSWORD.sealed {
         secret.argon2id.xchacha20.poly1305.gcp.secret = "projects/123456789/secrets/database-passphrase"
-        value = "ENC[ARGON2ID.XCHACHA20.POLY1305,<base64-versioned-payload>]"
+        value = ""
       }
     }
   }
@@ -114,9 +140,14 @@ profiles.default {
 
 Notes:
 - The config file can be in JSON or HOCON format (HOCON is a superset of JSON).
-- Relative file, secret-source, env-file, and sealed-template paths are resolved from the config file's directory, not the process working directory. Absolute paths are used as given.
+- `secenv` checks the whole config when it loads it: every profile, not only the selected one. It refuses a key that it does not know, an entry with two kinds of content, a profile key such as `env` at the top level, and a value that cannot be what its place needs: a marker, base64, a variable name, a regular expression, a cloud resource. The error names the path of the entry, for example `profiles.default.env.vars.TOKEN`. It never repeats the value, which may be a secret that is in the wrong place.
+- Other top-level keys are yours. Use them for helper sections that `${...}` substitutions refer to. A substitution refers to the file only. The process environment and other files are not read.
+- Examples shorten markers and age files with `...` or `<...>`. Supply real ciphertext before unlocking. Markers and base64 are checked at load time. Raw age files are checked on use. Use `value = ""` for a sealed variable that is not sealed yet.
+- Quote strings, particularly numbers, IP addresses and versions. The HOCON parser can silently change unquoted text. Avoid concatenating substitutions: an unresolved substitution in a concatenation can disappear.
+- Write a key that needs quotes, such as a path, as a block of its own: `"./file" { plain.literal = "text" }`. The parser does not accept a quoted key as part of a dotted path, an empty object with a space in it (`{ }`), or single-quoted strings.
+- Relative paths start at the config file's directory. Every output path, relative or absolute, must stay inside that directory. This also applies to in-place documents and template sources. Key files, env files and other content inputs can be outside it.
 - Use `secenv init` to generate a JSON example file, or write your own in HOCON format.
-- The `version` field is validated against the CLI version. The config cannot be newer than the CLI, and major versions must match.
+- The config cannot be newer than the CLI, and major versions must match. A debug build with version `0.0.0` skips this compatibility check.
 - SSH keys for ordinary secure variables and temporary files support `literal`, `file`, `env`, `gcp`, `aws`, and `pkcs11` sources under `secret.ssh`. A PKCS#11 key stays on the token; the PIN is prompted for.
 - Sealed-file and inline profile-value SSH keys and Argon2id passphrases support the same `literal`, `file`, `env`, `gcp`, and `aws` source forms under the selected algorithm.
 
@@ -176,7 +207,7 @@ secenv unlock --profile local
 ```
 
 ```text
-export DATABASE_PASSWORD=database-password
+export 'DATABASE_PASSWORD'='database-password'
 ```
 
 A public key is enough when another person seals and you unlock. This line is only an example of the format:
@@ -280,25 +311,21 @@ The same `secret.ssh.pkcs11` block works for a `secure` value or a sealed file. 
 ### 2) Unlock variables and manage temporary files
 
 ```bash
-# Print key=value pairs for the default profile
+# Print export lines only for profiles without files. The quick start above needs a command.
 secenv unlock
 
 # Use a specific profile and config path
 secenv unlock --config /path/to/secenv.conf --profile production
 
-# Load into a POSIX shell (bash/zsh)
-eval "$(secenv unlock --profile production)"
+# In a script, check the unlock before evaluating the exports. Disable shell tracing.
+exports=$(secenv unlock --profile production) || exit $?
+eval "$exports" || exit $?
+unset exports
 ```
 
 To run a command with the variables set:
 
 ```bash
-# Run a program with the default allowlist (PATH, HOME, USER, LANG, LC_*, TERM, TMPDIR)
-secenv unlock --profile production -- env | sort
-
-# Opt in to the full host environment with env.inherit = true, or add names with env.keep
-secenv unlock --profile production -- printenv | sort
-
 # Execute a command (temporary files defined in the profile will be created and cleaned up)
 secenv unlock --profile production -- make deploy
 
@@ -310,10 +337,12 @@ secenv unlock --profile production --force -- make deploy
 ```
 
 Output format when printing:
+```text
+export 'APP_NAME'='myapp'
+export 'SECRET_TOKEN'='...'
 ```
-APP_NAME=myapp
-SECRET_TOKEN=...
-```
+
+Name and value are single-quoted, so a POSIX shell that evaluates the lines expands nothing in them. A profile that renders files is not printed: pass a command instead.
 
 **Note**: When executing a command, files defined in `profiles.<profile>.files` are created before the command runs and deleted afterward. With `--force`, a pre-existing file is restored instead of deleted.
 
@@ -337,7 +366,7 @@ profiles.production.auth {
 }
 ```
 
-Generate a verifier and paste it into the profile. secenv does not rewrite the config, because round-tripping HOCON would discard comments and substitutions:
+Generate a verifier and paste it into the profile. secenv does not rewrite the config, because round-tripping HOCON would discard comments and substitutions. The verifier must be Argon2id version 19 with 19 MiB to 1 GiB of memory, 2 to 64 iterations, 1 to 16 lanes, a salt of at least 8 bytes and a 32-byte hash. High settings can still exhaust a small machine.
 
 ```bash
 secenv auth password
@@ -350,9 +379,9 @@ secenv unlock --profile production
 secenv seal --profile production --password "$PROFILE_PASSWORD" --env-var DATABASE_PASSWORD
 ```
 
-`auth.system` is a human presence check for the current user. Piping a password into secenv cannot satisfy it, and another account is not accepted.
+`auth.system` asks the OS to authenticate the current account. This does not prove that a person is physically present. The password prompt reads the terminal, not piped input.
 
-On macOS, the system dialog accepts Touch ID or that user's password, not Apple Watch. If Touch ID is unavailable, not enrolled, or not permitted for this process, macOS asks for the password instead of skipping the check. The dialog needs a local graphical session.
+On macOS, secenv requests `DeviceOwnerAuthentication` in a local graphical session. The OS chooses the available methods, which can include Touch ID or the account password. The behavior with Apple Watch has not been tested.
 
 On Linux, glibc builds load the system PAM library and ask the `sudo` stack. A fingerprint is offered only when that stack includes one. Otherwise the current user's password is read from the terminal. This needs `/dev/tty` and `libpam`. It does not open a login session. Musl builds do not include this check.
 
@@ -376,7 +405,7 @@ The temporary files feature allows you to create files with sensitive content th
 3. **Creation**: Before the command runs, all files are created with their decrypted content. Printing exports does not create files
 4. **Directory creation**: Parent directories are automatically created if they don't exist
 5. **Conflict handling**: If a file already exists, the operation fails unless `--force` is used
-6. **Cleanup**: Created files are deleted; pre-existing files overwritten with `--force` are restored. This also happens when the command is interrupted or `secenv` is killed. See [Cleanup and interrupted runs](#cleanup-and-interrupted-runs)
+6. **Cleanup**: secenv removes created files and restores pre-existing ones. If the parent is killed, the guard attempts recovery. See [Cleanup and interrupted runs](#cleanup-and-interrupted-runs) for the limits.
 7. **Error handling**: A cleanup failure is reported as a command failure. The cleanup is then tried again by the guard process and by the next run
 
 ### Example use case
@@ -385,15 +414,19 @@ The temporary files feature allows you to create files with sensitive content th
 profiles.production {
   files {
     # Temporary kubeconfig for kubectl commands
-    "./kubeconfig".secure {
-      secret.ssh.gcp.secret = "projects/myproject/secrets/ssh-key"
-      value.base64 = "<base64-encoded-age-file>"
+    "./kubeconfig" {
+      secure {
+        secret.ssh.gcp.secret = "projects/myproject/secrets/ssh-key"
+        value.base64 = "<base64-encoded-age-file>"
+      }
     }
-    
+
     # Temporary service account key
-    "./service-account.json".secure {
-      secret.ssh.file = "/path/to/id_ed25519"
-      value.base64 = "<base64-encoded-age-file>"
+    "./service-account.json" {
+      secure {
+        secret.ssh.file = "/path/to/id_ed25519"
+        value.base64 = "<base64-encoded-age-file>"
+      }
     }
   }
   
@@ -432,7 +465,7 @@ profiles.production.env.vars {
 }
 ```
 
-During `unlock`, each complete marker is decrypted and the plaintext becomes the variable's value. The configured algorithm must match the marker. `KEY.secure` values hold a raw age file encrypted to an SSH key; use `KEY.sealed` for the shared marker format and Argon2id support.
+During `unlock`, each complete marker is decrypted and the plaintext becomes the variable's value. The configured algorithm must match the marker. Both are checked when the config is loaded: `value` is one complete marker of that algorithm, or empty until the value is sealed. Anything else is refused, and the error does not repeat it. `KEY.secure` values hold a raw age file encrypted to an SSH key; use `KEY.sealed` for the shared marker format and Argon2id support.
 
 Generate a marker for a configured profile variable and write it to stdout:
 
@@ -445,7 +478,7 @@ Paste the emitted marker into the variable's `value` field. Secenv does not rewr
 
 ### Sealed HOCON and JSON documents
 
-Profiles can decrypt individual string values inside existing HOCON or JSON documents. Each file or template selects SSH or Argon2id/XChaCha20-Poly1305 and loads its own key material from a literal, file, environment variable, GCP Secret Manager, or AWS Secrets Manager. All required secrets are loaded and every document is decrypted and authenticated in zeroized in-memory buffers before any plaintext document is written.
+Profiles can decrypt individual string values inside existing HOCON or JSON documents. Each file or template selects SSH or Argon2id/XChaCha20-Poly1305 and loads its own key material from a literal, file, environment variable, GCP Secret Manager, or AWS Secrets Manager. All documents are decrypted before any plaintext document is written. Anyone with the SSH public key can create a valid ciphertext. Neither format binds a marker to a field, profile, or revision. Check the recipient independently before sealing.
 
 SSH markers contain a base64-encoded [age](https://age-encryption.org) file encrypted to one `ssh-ed25519` or `ssh-rsa` public key. The same file decrypts with `age -d -i <private key>`. ECDSA and `sk-` security keys cannot encrypt.
 
@@ -575,18 +608,17 @@ HOCON resolves `password_copy` to `"plaintext"` before secenv traverses the docu
 
 Behavior and constraints:
 
-- A marker must occupy the complete string value. Decrypted values are emitted as strings.
+- A marker must occupy the complete string value. Decrypted values are emitted as strings. A string that only looks like a marker is an error and is not passed on as plaintext: one with a space before or after it, or with `enc[` in lower case.
 - A marker's algorithm must match its file or profile variable's configured secret type; mixed algorithms within one file are rejected.
 - `argon2id.xchacha20.poly1305` uses Argon2id with 19 MiB memory, 2 iterations, and 1 lane to derive a 256-bit key. Its versioned payload contains a random 16-byte salt, random 24-byte nonce, and authenticated XChaCha20-Poly1305 ciphertext. Use a high-entropy passphrase.
-- Environment variables used as any secret source are removed from provider helper processes and child commands run by `secenv unlock`. Provider helpers use the same environment policy as the child. Defining the same name explicitly in `profiles.<profile>.env.vars` reintroduces it only for the final child. The original value remains in secenv's parent process environment.
-- Inside managed HOCON/JSON documents, unmarked strings and all numbers, booleans, arrays, objects, and null values are preserved. A profile variable configured with `sealed` must contain one complete marker.
-- Documents are parsed strictly as HOCON and materialized as canonical JSON, which is valid HOCON. HOCON substitutions, including `${...}` copies and system-environment substitutions such as `${HOME}`, are rejected.
+- Environment variables used as any secret source are removed from provider helper processes and child commands run by `secenv unlock`. This holds for the source variables of every profile in the config, not only of the selected one. Provider helpers use the same environment policy as the child. Defining the same name explicitly in `profiles.<profile>.env.vars` reintroduces it only for the final child. The original value remains in secenv's parent process environment. `PATH`, `HOME`, and `XDG_STATE_HOME` cannot be secret sources, because `secenv` needs them itself.
+- JSON is tried first, then HOCON. Output is pretty-printed JSON. Unmarked values are reserialized from the parsed tree. Formatting, unquoted text and the precision of very large numbers can change. Review the diff after `seal --path`.
 - In-place source bytes, formatting, comments, and basic file permissions are restored after execution. Atomic replacement creates a new inode, so original ownership, hard-link identity, ACLs, extended attributes, and timestamps are not guaranteed to be preserved.
 - In-place files and template sources must already exist and must be regular files inside the current project directory. Symbolic links, hard-linked files on Unix, and paths outside the project are rejected.
 - Decrypted files use mode `0600` on Unix.
 - Template outputs are removed after execution. With `--force`, a pre-existing output is restored instead of deleted.
 - A template source may be configured for only one output because each output owns an independent key.
-- Restoration runs after successful commands, command failures, startup errors after replacement, timeout, Ctrl-C, Ctrl-\, SIGHUP, and SIGTERM. After SIGKILL or a crash of `secenv`, a guard process restores the files. After a power loss, the next run does. [Cleanup and interrupted runs](#cleanup-and-interrupted-runs) has the details and the limits. Cleanup overwrites the plaintext inode before unlinking it, so an open descriptor or hard link does not keep the secret. A crash can still leave a `.secenv-partial-*` file; the next `unlock` scrubs and removes those files in the project directory.
+- Live cleanup overwrites the plaintext inode before unlinking it. This is not secure erasure of physical media or snapshots. Reserve `.secenv-partial-*` for secenv: the sweep treats unlocked regular files with this prefix as leftovers. See [Cleanup and interrupted runs](#cleanup-and-interrupted-runs).
 - While an in-place file is unlocked, the work tree holds its plaintext. Do not commit during that time. The commit would keep the secret in the repository history, and `secenv` cannot undo that.
 - Do not rename the parent directories of configured files while `secenv unlock` is active. Cleanup goes by path.
 - Selecting a document with no valid marker is an error, as are malformed markers and failed decryptions.
@@ -601,18 +633,18 @@ Before `secenv` exits, it undoes each of these files. A file that `secenv` creat
 
 Cleanup runs after the command exits, whatever its exit status. It also runs after a startup failure, a timeout, and SIGINT, SIGTERM, SIGHUP, or SIGQUIT.
 
-- On the first signal, `secenv` sends the same signal to the command. On a timeout it sends SIGTERM. It then waits for the command to exit.
+- On the first forwarded signal, `secenv` sends the same signal to the command. On a timeout it sends SIGTERM. It then waits for the command to exit. The timeout starts with the command; it does not cover providers or prompts.
 - If the command still runs 5 seconds later, `secenv` kills it. A second signal kills it at once.
 - `secenv` cleans up when the command is gone, and exits with 124 after a timeout or with 128 plus the signal number otherwise (130, 143, 129, 131).
 - If the command itself is ended by a signal, `secenv` exits with 128 plus that signal number.
 
 ### The terminal
 
-With a controlling terminal, the command runs in the process group of `secenv`. It can read the terminal, and Ctrl-C, Ctrl-\ and Ctrl-Z work as they do without `secenv`:
+With a controlling terminal, the command starts in the process group of `secenv` and can read the terminal.
 
-- The terminal sends Ctrl-C and Ctrl-\ to the command directly. `secenv` does not send them a second time. It waits for the command, cleans up, and exits with the command's status.
+- In the foreground, `secenv` assumes the command already received SIGINT and SIGQUIT. A signal sent only to `secenv` can be ignored. Ctrl-C can miss a command that changed process groups. Other signals sent to the whole group can be delivered twice.
 - Ctrl-Z stops `secenv` and the command together, and `fg` continues both. The files stay rendered while the job is stopped.
-- A timeout, or a signal that is sent to `secenv` alone, reaches the command but not the processes that the command started. `timeout --foreground` has the same limit.
+- A timeout targets the command, not its descendants. Check the exit status in scripts. Returning 130 is different from the wrapper itself dying of SIGINT.
 
 Without a controlling terminal, as in CI or under a service manager, the command leads its own process group. `secenv` signals the whole group and, if necessary, kills it.
 
@@ -630,18 +662,19 @@ A copy that the command made under another name is not known to `secenv` and sta
 
 A process cannot handle SIGKILL, a crash, or a power loss. For these cases `secenv` writes a crash journal before it renders the first file.
 
-- Journals are in `$XDG_STATE_HOME/secenv`, or in `~/.local/state/secenv` when `XDG_STATE_HOME` is not set to an absolute path. `secenv` sets that directory to mode `0700`. It is outside every project, so a repository cannot supply a journal.
-- A journal holds paths, and the previous contents of each file that was replaced: the sealed form of an in-place file, or your own file that `--force` replaced. It never holds a secret that `secenv` decrypted. It is deleted when cleanup is complete.
+- Journals are in `$XDG_STATE_HOME/secenv`, or in `~/.local/state/secenv` when `XDG_STATE_HOME` is not an absolute path. This must be a real directory that belongs to you. `secenv` sets it to mode `0700`. Keep it outside checkouts, persistent and private: a journal can cause writes to any path your account can change.
+- A journal holds paths and the previous contents of replaced files. Treat it as sensitive. `--force` can capture existing plaintext, including another run's output if state directories differ or two names alias one file.
 - While files are rendered, a second `secenv` process, the guard, waits in the background. When `secenv` dies, the guard stops the command with SIGTERM, kills it after 5 seconds if necessary, and undoes the journal.
-- When the guard is gone as well, the next `secenv unlock` by the same user undoes the journal before it does anything else, and reports each path it cleaned up. This works from any directory and with any config.
+- If the guard is gone too, recovery is attempted when a later `unlock` or document `seal --for` opens a project using the same state directory. The config must load and the profile gate must pass first. One unreadable journal no longer blocks recovery of the rest, but can still prevent new renders.
 - A profile that renders files is refused when `secenv` finds no state directory. A profile without files needs none.
-- A path that the journal of another run names is refused, also with `--force`.
+- Runs using the same state directory check other journals for claimed paths, even with `--force`. This check is not an atomic reservation. Use distinct paths and a local file system with working locks. Do not seal a document while it is unlocked.
+- A journal entry names an absolute path, and restores the permission bits of a file only. It cannot set a setuid, setgid, or sticky bit.
 
 ### Limits
 
 - After a power loss, the plaintext stays on disk until that user runs `secenv unlock` again. The same is true when `secenv` and its guard are killed together, for example by `killall -9 secenv`, by a job runner that kills the whole process tree, or by a logout that ends the session.
 - Recovery needs the journal. In a container, the state directory is usually inside the container while the project is on a mount. If such a container is destroyed after a kill, the journal is lost and the file stays. Set `XDG_STATE_HOME` to storage that lives as long as the project does.
-- Recovery goes by path. If the project directory was moved before the next run, the file is not found, and `secenv` prints a warning that names the old path. If you changed a file after an interrupted run, recovery replaces it with the recorded original.
+- Recovery goes by path. It cannot scrub renamed files after a kill. An inaccessible or moved directory can cause a journal to be discarded even though the plaintext remains. Guard warnings are not visible. If you changed a file after an interruption, recovery can overwrite it with the recorded original. Check affected files before resuming work.
 - After a kill, a directory that `secenv` created for an output can stay behind, empty.
 - A commit that is made while an in-place file is unlocked keeps the plaintext in the repository history.
 - Software that copies files while the command runs, such as backup, sync, snapshot, and indexing tools, is outside the control of `secenv`.
@@ -651,7 +684,9 @@ A process cannot handle SIGKILL, a crash, or a power loss. For these cases `sece
 
 ### Top-level
 
-```hocon
+This is an outline of the keys, not a file that loads.
+
+```text
 version = "<semver>"
 profiles = { 
   <name> = { 
@@ -677,8 +712,10 @@ profiles = {
     files = { ... }              # optional
     env = { 
       inherit = false            # optional; true keeps the full host environment
-      keep = [<regex>],          # optional; each pattern must match the whole name
+      keep = [<regex>],          # optional; each pattern must match the whole name.
+                                 # Not together with inherit = true
       vars = { ... }             # optional
+      from = [ { file|gcs|aws = ... } ]   # optional; env files, applied in order
     } 
   } 
 }
@@ -691,26 +728,32 @@ profiles.<profile>.files {
   # Define temporary files that will be created before command execution
   # and automatically cleaned up afterwards
   
-  # Plain file content
-  "/path/to/file".plain.literal = "file content"
-  "/path/to/file".plain.base64 = "<base64-encoded content>"
-  
+  # Plain file content. A path is a quoted key with a block of its own.
+  "./path/to/file" {
+    plain.literal = "file content"
+    # or plain.base64 = "<base64-encoded content>"
+  }
+
   # Secure file content (SSH-decrypted age file)
-  "/path/to/secure.key".secure {
-    # Use any of the same SSH secret sources as environment variables
-    secret.ssh.file = "/path/to/id_ed25519"
-    # or secret.ssh.literal, secret.ssh.env, secret.ssh.gcp, or secret.ssh.aws
-    
-    value.literal = "-----BEGIN AGE ENCRYPTED FILE-----..."
-    # or value.base64 = "<base64-encoded age file>"
+  "./path/to/secure.key" {
+    secure {
+      # Use any of the same SSH secret sources as environment variables
+      secret.ssh.file = "/path/to/id_ed25519"
+      # or secret.ssh.literal, secret.ssh.env, secret.ssh.gcp, or secret.ssh.aws
+
+      value.literal = "-----BEGIN AGE ENCRYPTED FILE-----..."
+      # or value.base64 = "<base64-encoded age file>"
+    }
   }
 }
 ```
 
+Every output path stays inside the directory of the config. An entry has exactly one kind of content: `plain`, `secure`, `file`, `gcs`, or `aws`.
+
 ### Profiles and environment
 
 ```hocon
-profiles.<profile>.env.keep = ["^PATH$", "^LC_.*"]  # optional
+profiles.<profile>.env.keep = ["AWS_PROFILE", "KUBE.*"]  # optional; not together with inherit = true
 profiles.<profile>.env.vars {                          # optional
   # Plain values (inline only)
   KEY.plain.literal = "value"
@@ -761,6 +804,9 @@ profiles.<profile>.env.vars {                          # optional
 
 Important:
 - Direct profile values can be loaded from `file`, `gcs`, or `aws`; inline plain values use `literal` or `base64`.
+- A variable has exactly one of `plain`, `secure`, `sealed`, `file`, `gcs`, or `aws`. Its name is a shell identifier, and its value cannot hold a null byte.
+- A string is written in quotes. A number or a boolean is not turned into text.
+- A `gcs` or `aws` reference cannot be empty, start with `-`, or hold a control character, so the provider CLI cannot take it for an option. A PKCS#11 `module` is an absolute path.
 - SSH encryption supports `ssh-ed25519` and `ssh-rsa` only. A public key can seal; unlocking requires the matching OpenSSH private key.
 
 ## CLI reference
@@ -776,25 +822,26 @@ secenv unlock [OPTIONS] [--] [COMMAND...]
 Options:
   -c, --config <path>     Path to config (default: secenv.conf)
   -p, --profile <name>    Profile name (default: default)
-  -f, --force             Overwrite existing files defined in the manifest
+  -f, --force             Overwrite existing files defined in the manifest; requires COMMAND
       --timeout <seconds> Maximum subcommand runtime; requires COMMAND
       --password <password> Profile password required by auth.password
 ```
 
 Behavior:
-- Without `COMMAND`, prints POSIX `export KEY=VALUE` lines to stdout.
+- Without `COMMAND`, prints POSIX `export 'KEY'='VALUE'` lines to stdout.
 - With `COMMAND`, executes it with variables set and temporary files created. Files are automatically cleaned up after the command completes.
 - With `--timeout`, sends the command SIGTERM after the given number of seconds, kills it if it still runs 5 seconds later, cleans up plaintext files, and exits 124 when cleanup succeeds.
-- On SIGINT, SIGTERM, SIGHUP, or SIGQUIT, passes the signal on to the command, kills the command if it still runs 5 seconds later, cleans up, and exits with 128 plus the signal number. See [Cleanup and interrupted runs](#cleanup-and-interrupted-runs).
-- By default the child, `gcloud`, and `aws` environments are cleared and only a small allowlist is kept (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, plus Windows equivalents). `env.inherit = true` keeps the full host environment. `env.keep` adds regular expressions that must match an entire variable name. Default cloud credential files under the home directory are still available. Other names, such as `AWS_PROFILE` or `HTTPS_PROXY`, need `env.keep` or `env.inherit`.
+- For a forwarded stop signal, `secenv` waits up to five seconds before killing the command. After successful cleanup it normally returns 128 plus the signal number. With a controlling terminal, SIGINT and SIGQUIT may be treated as already delivered. See [The terminal](#the-terminal).
+- By default the child, `gcloud`, and `aws` environments are cleared and only a small allowlist is kept (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, plus Windows equivalents). `env.inherit = true` keeps the full host environment. `env.keep` adds regular expressions that must match an entire variable name. A profile sets one of the two, not both. Default cloud credential files under the home directory are still available. Other names, such as `AWS_PROFILE` or `HTTPS_PROXY`, need `env.keep` or `env.inherit`.
 - Printing exports does not render temporary or sealed files. Pass a command when the profile defines those files.
-- Environment variables configured as secret sources are removed from provider helpers and the child environment unless explicitly reintroduced through `env.vars` for the final child.
+- Environment variables configured as secret sources, in any profile of the config, are removed from provider helpers and the child environment unless explicitly reintroduced through `env.vars` for the final child.
+- `COMMAND` is found as a shell finds it: in the `PATH` that the command itself gets, which is the profile's `PATH` variable when it sets one. A script without a `#!` line runs in `/bin/sh`.
 - Temporary files defined in `profiles.<profile>.files` are created before command execution:
   - Parent directories are automatically created if they don't exist
   - If a file already exists, the command fails unless `--force` is specified
   - Files support both plain and secure (SSH-encrypted) content
   - Created files are removed; pre-existing files overwritten with `--force` are restored
-- Sealed in-place files and template outputs exist in decrypted form only while `unlock` is active and are restored or removed before it exits.
+- On successful cleanup `secenv` restores in-place files and removes or restores template outputs. An interruption or failed restore can leave plaintext behind. See [Limits](#limits).
 
 ### seal
 Encrypt a value using the SSH key or Argon2id passphrase configured for a sealed document or profile environment variable.
@@ -846,7 +893,7 @@ secenv init [--path <path>] [--force]
 ```
 
 Notes:
-- Creates an example file at `--path` (default: `secenv.conf`) in JSON format.
+- Creates an example file at `--path` (default: `secenv.conf`) in JSON format. The file is new and readable by you alone. An existing file is kept unless `--force` is given, which removes what is at the path first: a symbolic link there is replaced and not followed.
 - The config file can be in JSON or HOCON format (HOCON is a superset of JSON, so both work).
 - Review and adapt the generated file to add your `version`, `profiles`, and `vars` as shown in the examples.
 
@@ -854,28 +901,32 @@ Notes:
 
 - Install and authenticate `gcloud` (`gcloud auth login` or service account with suitable permissions). `gcloud` and `aws` use the profile environment policy. A non-default config variable must be passed with `env.keep` or `env.inherit`.
 - Ensure the identity has access to the relevant secrets (e.g., Secret Manager Secret Accessor).
-- Accepted secret identifier format: `projects/<project>/secrets/<name>` (optional `/versions/<version>`; defaults to `latest`).
+- Accepted secret identifier format: `projects/<project>/secrets/<name>` (optional `/versions/<version>`; defaults to `latest`). A version in the resource name and a `version` key beside it must agree.
+- `secenv` runs `gcloud` with `CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1`. Older SDK logs can hold secret values. See [Earlier cloud CLI use](operations.md#earlier-cloud-cli-use) for historical exposure and rotation guidance.
 
 ## Troubleshooting
 
-- "Profile '<name>' not found": Verify `profiles.<name>` exists in the config.
-- "Failed to parse HOCON config": Validate HOCON syntax and file path.
-- "File '<path>' already exists": A temporary file conflicts with an existing file. Use `--force` to replace it temporarily and restore it afterward.
-- "'<path>' is in use by another secenv run, or is waiting for that run's cleanup": Another `secenv unlock` has rendered this path, or an interrupted run could not be cleaned up. Wait for the other run. If there is none, read the warning that `secenv` prints at the start. It names the crash journal and the reason.
+- `Profile '<name>' not found`: Verify `profiles.<name>` exists in the config.
+- `Invalid config file: <path>` with "The file is not valid HOCON or JSON": Check the syntax. A quoted key cannot be part of a dotted path: write `"./file" { ... }`.
+- `Invalid config file: <path>` with a path such as `profiles.<name>.env.vars.<KEY>`: Check the named entry. "Unknown field" and "unknown variant" often indicate typos. "Expected exactly one of ..." means the entry must select one kind of content.
+- "`<key>` has no effect at the top level": `auth`, `env`, `files`, and `sealed` belong to a profile: `profiles.<name>.<key>`.
+- "`inherit = true` passes every host variable, so `keep` has nothing to add": Remove one of the two keys.
+- `File '<path>' already exists`: Check for a live run or an interrupted cleanup first. Only use `--force` for a known pre-existing file that you want to restore afterward.
+- `'<path>' is in use by another secenv run, or is waiting for that run's cleanup`: Wait for the other run. If none exists, follow [After interruption](operations.md#after-interruption).
 - "Cannot render secret files, because a run that is killed could not be cleaned up": `secenv` found no place for its crash journal. Set `HOME` or `XDG_STATE_HOME` to an absolute path.
-- "cleaned up '<path>' after an interrupted run": An earlier run was killed. Its file at this path has now been removed or restored. No action is needed.
-- "Crash journal '<file>' is unreadable": Check the paths that the file names for leftover plaintext, then delete the file. Until then, `secenv` refuses to render files.
+- `cleaned up '<path>' after an interrupted run`: Check that the restored content is the intended revision. Recovery can overwrite later changes.
+- `Crash journal '<file>' is unreadable`: Rendering may be blocked. Protect the journal and reconcile the original files before deciding what to discard. See [After interruption](operations.md#after-interruption).
 - GCP access errors: Check `gcloud` authentication, project, permissions, and secret name.
 - SSH decryption errors: Ensure the private key is an OpenSSH `ssh-ed25519` or `ssh-rsa` key and corresponds to the age file. A passphrase-protected key prompts once; the passphrase is not stored in the config. Encrypted PEM keys are not supported. Convert one with `ssh-keygen -p -o -f <key>`.
 - Sealed value errors: Ensure each marker uses `ENC[SSH,<base64>]` or `ENC[ARGON2ID.XCHACHA20.POLY1305,<base64>]` and matches its file or profile-variable configuration.
 - System authentication errors: `auth.system` requires an interactive prompt for the current user. It cannot be skipped with a piped password. On macOS, enter that user's password in the system dialog when Touch ID is unavailable. On Linux, the `sudo` PAM stack must be installed and `/dev/tty` must be available.
 - Profile password errors: Generate the verifier with `secenv auth password` and quote it in HOCON. Pass the same password with `--password` or at the prompt. A password passed to a profile that does not set `auth.password` is rejected.
-- File cleanup errors: A cleanup failure is reported as a command failure. The crash journal stays, so the guard process and the next `secenv unlock` try again.
+- File cleanup errors: Live cleanup failures cause a nonzero exit. Check the actual outputs and journal. A later recovery attempt can miss moved files or discard entries with inaccessible parent directories.
 
 ## Testing
 
-```
-cargo run -- unlock -- env
+```sh
+cargo test --locked
 ```
 
 ## Contributing
@@ -883,7 +934,7 @@ cargo run -- unlock -- env
 ### Development
 
 ```bash
-git clone https://github.com/cchexcode/secenv
+git clone https://github.com/nullbadger/secenv
 cd secenv
 cargo build
 cargo test
@@ -891,7 +942,7 @@ cargo test
 
 ## License
 
-MIT – see [LICENSE](../LICENSE).
+MIT. See the `LICENSE` file in the repository root.
 
 ## Related projects
 

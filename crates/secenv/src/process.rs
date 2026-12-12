@@ -1,46 +1,91 @@
-//! Process environment, provider commands, and crash hardening.
-//!
-//! Secret-source variables are captured once on the main thread and removed
-//! from this process before any worker starts. The child and cloud CLIs then
-//! receive the profile environment policy, not a vendor-specific allowlist.
+//! This process and the command it started: startup, signals, the terminal.
 
-use {
-    anyhow::{Context, Result},
-    std::{
-        collections::HashMap,
-        ffi::{OsStr, OsString},
-        path::{Path, PathBuf},
-        process::Command,
-    },
-    zeroize::Zeroizing,
-};
+use anyhow::{Context, Result};
 
-pub(crate) const MAX_SECRET_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_DOCUMENT_BYTES: usize = 32 * 1024 * 1024;
+/// Proof that the async runtime has not started, so this is the only thread.
+///
+/// Changing the process environment is sound only then. The value cannot leave
+/// the main thread, exists once, and is consumed when the runtime is built.
+pub(crate) struct Startup {
+    main_thread_only: std::marker::PhantomData<*const ()>,
+}
 
-const CHILD_EXACT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "TERM",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "USERPROFILE",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-];
+impl Startup {
+    /// The first call gets the value. Core dumps are disabled before any secret
+    /// is read. Failure is ignored: some sandboxes reject `setrlimit`, and a dump
+    /// is still worse than continuing.
+    pub(crate) fn take() -> Option<Self> {
+        static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `setrlimit` only reads the struct it is given, and `limit` outlives the call.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) };
+        }
+        Some(Self {
+            main_thread_only: std::marker::PhantomData,
+        })
+    }
+
+    pub(crate) fn into_runtime(self) -> Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("Failed to start runtime")
+    }
+}
+
+/// What this process says to, and asks of, the person who started it.
+pub(crate) struct Host;
+
+impl Host {
+    /// Write one line to stderr.
+    ///
+    /// `eprintln!` panics when stderr cannot be written. That is the case after
+    /// the terminal was closed, and cleanup has to go on then. A line that cannot
+    /// be written is dropped.
+    pub(crate) fn report(line: std::fmt::Arguments<'_>) {
+        // The test harness captures the print macros only.
+        #[cfg(test)]
+        eprintln!("{line}");
+        #[cfg(not(test))]
+        {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        }
+    }
+
+    /// Read a secret from the controlling terminal, without echo.
+    ///
+    /// A unit test never reaches the terminal: it would wait for a person.
+    pub(crate) fn ask_secret(prompt: &str) -> std::io::Result<zeroize::Zeroizing<String>> {
+        #[cfg(test)]
+        {
+            let _ = prompt;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unit tests have no terminal",
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            rpassword::prompt_password(prompt).map(zeroize::Zeroizing::new)
+        }
+    }
+}
 
 /// A process id that is safe to signal. It is above 1, so a signal can never go to
 /// secenv's own group, to every process, or to init.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ProcessId(i32);
+pub(crate) struct Id(i32);
 
-impl ProcessId {
+impl Id {
     fn new(id: u32) -> Option<Self> {
         i32::try_from(id).ok().filter(|id| *id > 1).map(Self)
     }
@@ -70,39 +115,71 @@ impl ProcessId {
 
 /// The command secenv started: one process, or the process group it leads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CommandTarget {
-    Process(ProcessId),
-    Group(ProcessId),
+pub(crate) enum Target {
+    Process(Id),
+    Group(Id),
 }
 
-impl CommandTarget {
+impl Target {
     pub(crate) fn process(id: u32) -> Option<Self> {
-        ProcessId::new(id).map(Self::Process)
+        Id::new(id).map(Self::Process)
     }
 
     pub(crate) fn group(id: u32) -> Option<Self> {
-        ProcessId::new(id).map(Self::Group)
+        Id::new(id).map(Self::Group)
     }
 
     /// The process secenv started. A group is led by it.
     #[cfg(unix)]
-    fn first_process(self) -> ProcessId {
+    fn first_process(self) -> Id {
         match self {
             | Self::Process(id) | Self::Group(id) => id,
         }
     }
+
+    /// Send `signal`. False when the target no longer exists.
+    #[cfg(unix)]
+    pub(crate) fn signal(self, signal: i32) -> bool {
+        let id = match self {
+            | Self::Process(Id(id)) => id,
+            | Self::Group(Id(id)) => -id,
+        };
+        // SAFETY: `kill` takes two integers and touches no memory of this process.
+        unsafe { libc::kill(id, signal) == 0 }
+    }
+
+    /// Ask the target to exit. Kill what is left of it after `grace`, or as soon
+    /// as the process secenv started has exited.
+    #[cfg(unix)]
+    pub(crate) fn stop(self, grace: std::time::Duration) {
+        if !self.signal(libc::SIGTERM) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            // Signal 0 delivers nothing. It only reports whether the target exists.
+            if !self.signal(0) {
+                return;
+            }
+            if self.first_process().is_unreaped() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        self.signal(libc::SIGKILL);
+    }
 }
 
-impl std::fmt::Display for CommandTarget {
+impl std::fmt::Display for Target {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            | Self::Process(ProcessId(id)) => write!(formatter, "process {id}"),
-            | Self::Group(ProcessId(id)) => write!(formatter, "group {id}"),
+            | Self::Process(Id(id)) => write!(formatter, "process {id}"),
+            | Self::Group(Id(id)) => write!(formatter, "group {id}"),
         }
     }
 }
 
-impl std::str::FromStr for CommandTarget {
+impl std::str::FromStr for Target {
     type Err = anyhow::Error;
 
     fn from_str(text: &str) -> Result<Self> {
@@ -117,391 +194,126 @@ impl std::str::FromStr for CommandTarget {
     }
 }
 
-/// Process-wide limits and signals. Core dumps are disabled before any secret is read.
-pub(crate) struct HostProcess;
+/// The controlling terminal of this process.
+#[cfg(unix)]
+pub(crate) struct Terminal(std::fs::File);
 
-impl HostProcess {
-    /// Failure is ignored: some sandboxes reject `setrlimit`, and a dump is still worse than continuing.
-    pub(crate) fn disable_core_dumps() {
-        #[cfg(unix)]
-        {
-            let limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `setrlimit` only reads the struct it is given, and `limit` outlives the call.
-            let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) };
+#[cfg(unix)]
+impl Terminal {
+    /// `None` when this process has no controlling terminal.
+    pub(crate) fn open() -> Option<Self> {
+        std::fs::File::open("/dev/tty").ok().map(Self)
+    }
+
+    /// True when this process is in the foreground group. Only that group
+    /// receives the signals the keyboard generates.
+    pub(crate) fn is_foreground(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `tcgetpgrp` reads the foreground group of a descriptor that `self` keeps
+        // open. `getpgrp` takes no arguments and cannot fail.
+        unsafe { libc::tcgetpgrp(self.0.as_raw_fd()) == libc::getpgrp() }
+    }
+}
+
+/// A signal that asks secenv to stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StopSignal {
+    Hangup,
+    Interrupt,
+    Quit,
+    Terminate,
+}
+
+impl StopSignal {
+    /// 128 plus the signal number, as a shell reports it.
+    pub(crate) fn exit_code(self) -> u8 {
+        match self {
+            | Self::Hangup => 129,
+            | Self::Interrupt => 130,
+            | Self::Quit => 131,
+            | Self::Terminate => 143,
         }
     }
 
-    /// Write one line to stderr.
-    ///
-    /// `eprintln!` panics when stderr cannot be written. That is the case after
-    /// the terminal was closed, and cleanup has to go on then. A line that cannot
-    /// be written is dropped.
-    pub(crate) fn report(line: std::fmt::Arguments<'_>) {
-        // The test harness captures the print macros only.
-        #[cfg(test)]
-        eprintln!("{line}");
-        #[cfg(not(test))]
-        {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "{line}");
-        }
-    }
-
-    /// Send `signal` to the target. False when the target no longer exists.
     #[cfg(unix)]
-    pub(crate) fn signal(target: CommandTarget, signal: i32) -> bool {
-        let id = match target {
-            | CommandTarget::Process(ProcessId(id)) => id,
-            | CommandTarget::Group(ProcessId(id)) => -id,
+    pub(crate) fn number(self) -> i32 {
+        match self {
+            | Self::Hangup => libc::SIGHUP,
+            | Self::Interrupt => libc::SIGINT,
+            | Self::Quit => libc::SIGQUIT,
+            | Self::Terminate => libc::SIGTERM,
+        }
+    }
+
+    /// Ctrl-C and Ctrl-\ go to every process in the terminal's foreground group.
+    #[cfg(unix)]
+    pub(crate) fn is_typed(self) -> bool {
+        matches!(self, Self::Interrupt | Self::Quit)
+    }
+
+    /// Report every stop signal until the receiver is dropped. `ready` resolves
+    /// once the handlers are installed.
+    #[cfg(unix)]
+    pub(crate) async fn listen(
+        ready: tokio::sync::oneshot::Sender<Result<()>>,
+        signals: tokio::sync::mpsc::UnboundedSender<Self>,
+    ) {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let streams = (|| {
+            std::io::Result::Ok((
+                signal(SignalKind::hangup())?,
+                signal(SignalKind::interrupt())?,
+                signal(SignalKind::quit())?,
+                signal(SignalKind::terminate())?,
+            ))
+        })();
+        let (mut hangup, mut interrupt, mut quit, mut terminate) = match streams {
+            | Ok(streams) => streams,
+            | Err(error) => {
+                let _ = ready.send(Err(error).context("Failed to install signal handlers"));
+                return;
+            },
         };
-        // SAFETY: `kill` takes two integers and touches no memory of this process.
-        unsafe { libc::kill(id, signal) == 0 }
-    }
+        let _ = ready.send(Ok(()));
 
-    /// Ask the target to exit. Kill what is left of it after `grace`, or as soon
-    /// as the process secenv started has exited.
-    #[cfg(unix)]
-    pub(crate) fn stop(target: CommandTarget, grace: std::time::Duration) {
-        if !Self::signal(target, libc::SIGTERM) {
-            return;
-        }
-        let deadline = std::time::Instant::now() + grace;
-        while std::time::Instant::now() < deadline {
-            // Signal 0 delivers nothing. It only reports whether the target exists.
-            if !Self::signal(target, 0) {
+        loop {
+            let received = tokio::select! {
+                _ = hangup.recv() => Self::Hangup,
+                _ = interrupt.recv() => Self::Interrupt,
+                _ = quit.recv() => Self::Quit,
+                _ = terminate.recv() => Self::Terminate,
+            };
+            if signals.send(received).is_err() {
                 return;
             }
-            if target.first_process().is_unreaped() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        Self::signal(target, libc::SIGKILL);
-    }
-
-    /// True when this process is in the foreground group of `terminal`. Only that
-    /// group receives the signals the keyboard generates.
-    #[cfg(unix)]
-    pub(crate) fn is_foreground(terminal: &std::fs::File) -> bool {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `tcgetpgrp` reads the foreground group of a descriptor that `terminal` keeps
-        // open. `getpgrp` takes no arguments and cannot fail.
-        unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp() }
-    }
-}
-
-enum CapturedSecret {
-    Value(Zeroizing<String>),
-    NotUnicode,
-}
-
-/// Secret-source values taken from the process environment, which is then cleared.
-pub(crate) struct SecretSources {
-    names: Vec<String>,
-    values: HashMap<String, CapturedSecret>,
-}
-
-impl SecretSources {
-    pub(crate) fn empty() -> Self {
-        Self {
-            names: Vec::new(),
-            values: HashMap::new(),
         }
     }
 
-    /// Copy secret-source variables, then remove them from this process.
-    ///
-    /// Must run on the main thread before the async runtime starts. After that,
-    /// another thread may be reading the environment and `remove_var` is unsound.
-    pub(crate) fn capture(mut names: Vec<String>) -> Self {
-        names.sort_unstable();
-        names.dedup();
-        names.retain(|name| !name.is_empty() && !name.contains('\0') && !name.contains('='));
+    #[cfg(windows)]
+    pub(crate) async fn listen(
+        ready: tokio::sync::oneshot::Sender<Result<()>>,
+        signals: tokio::sync::mpsc::UnboundedSender<Self>,
+    ) {
+        let streams =
+            (|| std::io::Result::Ok((tokio::signal::windows::ctrl_c()?, tokio::signal::windows::ctrl_close()?)))();
+        let (mut ctrl_c, mut close) = match streams {
+            | Ok(streams) => streams,
+            | Err(error) => {
+                let _ = ready.send(Err(error).context("Failed to install console handlers"));
+                return;
+            },
+        };
+        let _ = ready.send(Ok(()));
 
-        let mut values = HashMap::with_capacity(names.len());
-        for name in &names {
-            let captured = match std::env::var(name) {
-                | Ok(value) => CapturedSecret::Value(Zeroizing::new(value)),
-                | Err(std::env::VarError::NotUnicode(_)) => CapturedSecret::NotUnicode,
-                | Err(std::env::VarError::NotPresent) => continue,
+        loop {
+            let received = tokio::select! {
+                _ = ctrl_c.recv() => Self::Interrupt,
+                _ = close.recv() => Self::Hangup,
             };
-            values.insert(name.clone(), captured);
-        }
-
-        for name in &names {
-            // SAFETY: called from `main` before `Runtime::block_on`. No other thread
-            // has been started, so nothing else can read or write the environment.
-            unsafe { std::env::remove_var(name) };
-        }
-
-        Self { names, values }
-    }
-
-    pub(crate) fn names(&self) -> &[String] {
-        &self.names
-    }
-
-    pub(crate) fn get(&self, name: &str) -> Result<String, std::env::VarError> {
-        match self.values.get(name) {
-            | Some(CapturedSecret::Value(value)) => Ok(value.to_string()),
-            | Some(CapturedSecret::NotUnicode) => Err(std::env::VarError::NotUnicode(OsString::from(name))),
-            | None => Err(std::env::VarError::NotPresent),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_pairs(pairs: Vec<(String, String)>) -> Self {
-        let names = pairs.iter().map(|(name, _)| name.clone()).collect();
-        let values = pairs
-            .into_iter()
-            .map(|(name, value)| (name, CapturedSecret::Value(Zeroizing::new(value))))
-            .collect();
-        Self { names, values }
-    }
-}
-
-/// How much of the host environment a child command may see.
-#[derive(Clone, Debug)]
-pub(crate) struct ChildEnvironment {
-    inherit: bool,
-    keep: Vec<String>,
-}
-
-impl ChildEnvironment {
-    pub(crate) fn new(inherit: bool, keep: Option<&[String]>) -> Self {
-        Self {
-            inherit,
-            keep: keep.map(|patterns| patterns.to_vec()).unwrap_or_default(),
-        }
-    }
-
-    pub(crate) fn apply<C>(
-        &self,
-        command: &mut C,
-        host: impl Iterator<Item = (OsString, OsString)>,
-        sources: &SecretSources,
-    ) -> Result<()>
-    where
-        C: EnvironmentCommand,
-    {
-        if self.clears() {
-            let selected = self.select(host)?;
-            command.clear_environment();
-            for (key, value) in selected {
-                command.set_environment(&key, &value);
+            if signals.send(received).is_err() {
+                return;
             }
-        }
-        for name in sources.names() {
-            command.remove_environment(name);
-        }
-        Ok(())
-    }
-
-    fn clears(&self) -> bool {
-        !self.inherit || !self.keep.is_empty()
-    }
-
-    fn select(&self, host: impl Iterator<Item = (OsString, OsString)>) -> Result<Vec<(OsString, OsString)>> {
-        let patterns = self.compile_keep()?;
-        let mut selected = Vec::new();
-        for (key, value) in host {
-            let Some(name) = key.to_str() else {
-                continue;
-            };
-            let builtin = !self.inherit && Self::is_builtin(name);
-            let kept = patterns.iter().any(|pattern| Self::matches_full(pattern, name));
-            if builtin || kept {
-                selected.push((key, value));
-            }
-        }
-        Ok(selected)
-    }
-
-    fn compile_keep(&self) -> Result<Vec<regex::Regex>> {
-        self.keep
-            .iter()
-            .map(|pattern| {
-                regex::Regex::new(pattern).with_context(|| format!("Invalid regex pattern in env.keep: '{pattern}'"))
-            })
-            .collect()
-    }
-
-    fn is_builtin(name: &str) -> bool {
-        CHILD_EXACT.iter().any(|candidate| Self::names_match(name, candidate)) || name.starts_with("LC_")
-    }
-
-    fn matches_full(pattern: &regex::Regex, name: &str) -> bool {
-        pattern
-            .find(name)
-            .is_some_and(|found| found.start() == 0 && found.end() == name.len())
-    }
-
-    fn names_match(left: &str, right: &str) -> bool {
-        #[cfg(windows)]
-        {
-            left.eq_ignore_ascii_case(right)
-        }
-        #[cfg(not(windows))]
-        {
-            left == right
-        }
-    }
-}
-
-pub(crate) trait EnvironmentCommand {
-    fn clear_environment(&mut self);
-    fn set_environment(&mut self, key: &OsStr, value: &OsStr);
-    fn remove_environment(&mut self, key: &str);
-}
-
-impl EnvironmentCommand for Command {
-    fn clear_environment(&mut self) {
-        self.env_clear();
-    }
-
-    fn set_environment(&mut self, key: &OsStr, value: &OsStr) {
-        self.env(key, value);
-    }
-
-    fn remove_environment(&mut self, key: &str) {
-        self.env_remove(key);
-    }
-}
-
-impl EnvironmentCommand for tokio::process::Command {
-    fn clear_environment(&mut self) {
-        self.env_clear();
-    }
-
-    fn set_environment(&mut self, key: &OsStr, value: &OsStr) {
-        self.env(key, value);
-    }
-
-    fn remove_environment(&mut self, key: &str) {
-        self.env_remove(key);
-    }
-}
-
-/// A cloud CLI invocation. It uses the profile environment policy and a trusted binary.
-pub(crate) struct ProviderCommand;
-
-impl ProviderCommand {
-    pub(crate) fn prepare(program: &str, sources: &SecretSources, environment: &ChildEnvironment) -> Result<Command> {
-        let binary = TrustedBinary::resolve(program)?;
-        let mut command = Command::new(binary.path());
-        environment.apply(&mut command, std::env::vars_os(), sources)?;
-        command.env("PATH", binary.restricted_path());
-        command.stdin(std::process::Stdio::null());
-        Ok(command)
-    }
-
-    pub(crate) fn stderr_excerpt(stderr: &[u8]) -> String {
-        const LIMIT: usize = 1024;
-        let slice = if stderr.len() > LIMIT { &stderr[..LIMIT] } else { stderr };
-        String::from_utf8_lossy(slice).replace('\0', "")
-    }
-
-    pub(crate) fn bounded_output(bytes: &[u8], limit: usize) -> Result<&[u8]> {
-        if bytes.len() > limit {
-            anyhow::bail!("Provider output exceeds the {limit} byte limit");
-        }
-        Ok(bytes)
-    }
-}
-
-struct TrustedBinary {
-    path: PathBuf,
-}
-
-impl TrustedBinary {
-    fn resolve(program: &str) -> Result<Self> {
-        let search = std::env::var_os("PATH").context("PATH is not set; cannot locate a provider CLI")?;
-        let mut refused = None;
-        for directory in std::env::split_paths(&search) {
-            let candidate = directory.join(program);
-            if !candidate.is_file() {
-                continue;
-            }
-            let path = candidate
-                .canonicalize()
-                .with_context(|| format!("Failed to canonicalize provider executable {}", candidate.display()))?;
-            if Self::is_trusted(&candidate) && Self::is_trusted(&path) {
-                return Ok(Self { path });
-            }
-            refused.get_or_insert(candidate);
-        }
-        match refused {
-            | Some(candidate) => anyhow::bail!(
-                "Refusing to run '{}': the file or a directory above it is world-writable",
-                candidate.display()
-            ),
-            | None => anyhow::bail!("Could not find '{program}' on PATH"),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn restricted_path(&self) -> OsString {
-        let mut directories = Vec::new();
-        if let Some(parent) = self.path.parent() {
-            directories.push(parent.to_path_buf());
-        }
-        for directory in Self::system_directories() {
-            if directory.is_dir() && !Self::is_world_writable(&directory) {
-                directories.push(directory);
-            }
-        }
-        std::env::join_paths(directories).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
-    }
-
-    fn system_directories() -> Vec<PathBuf> {
-        [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/opt/homebrew/sbin",
-            "/usr/sbin",
-            "/sbin",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect()
-    }
-
-    fn is_trusted(path: &Path) -> bool {
-        let mut current = Some(path);
-        while let Some(component) = current {
-            if Self::is_world_writable(component) {
-                return false;
-            }
-            if component.parent() == Some(component) {
-                break;
-            }
-            current = component.parent();
-        }
-        true
-    }
-
-    /// A symbolic link is judged by its target. Linux reports every link as mode 0777, and
-    /// the directory that holds the link is checked on its own.
-    fn is_world_writable(path: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(path)
-                .map(|metadata| metadata.mode() & 0o002 != 0)
-                .unwrap_or(true)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            false
         }
     }
 }
@@ -510,132 +322,20 @@ impl TrustedBinary {
 mod tests {
     use super::*;
 
-    #[test]
-    fn captured_sources_do_not_return_values_that_were_not_recorded() {
-        let sources = SecretSources::from_pairs(vec![("SECENV_TEST_ONLY".to_string(), "secret".to_string())]);
-        assert_eq!(sources.get("SECENV_TEST_ONLY").unwrap(), "secret");
-        assert!(matches!(sources.get("OTHER"), Err(std::env::VarError::NotPresent)));
-    }
-
-    #[test]
-    fn keep_patterns_match_the_whole_name_and_the_default_drops_injection_variables() {
-        let policy = ChildEnvironment::new(false, Some(&["PATH".to_string(), "^LC_.*".to_string()]));
-        let host = [
-            ("PATH", "/usr/bin"),
-            ("PATH_SECRET", "nope"),
-            ("MY_PATH", "nope"),
-            ("LC_ALL", "C"),
-            ("LD_PRELOAD", "/tmp/evil.so"),
-            ("HOME", "/home/user"),
-            ("GITHUB_TOKEN", "token"),
-        ]
-        .into_iter()
-        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
-
-        let selected = policy.select(host).unwrap();
-        let names: Vec<_> = selected
-            .iter()
-            .filter_map(|(key, _)| key.to_str().map(str::to_owned))
-            .collect();
-        assert!(names.contains(&"PATH".to_string()), "{names:?}");
-        assert!(names.contains(&"LC_ALL".to_string()), "{names:?}");
-        assert!(names.contains(&"HOME".to_string()), "{names:?}");
-        assert!(!names.iter().any(|name| name == "PATH_SECRET" || name == "MY_PATH"));
-        assert!(!names.iter().any(|name| name == "LD_PRELOAD" || name == "GITHUB_TOKEN"));
-    }
-
-    #[test]
-    fn inherit_without_keep_does_not_clear_and_invalid_keep_is_rejected() {
-        let inherit = ChildEnvironment::new(true, None);
-        assert!(!inherit.clears());
-
-        let invalid = ChildEnvironment::new(false, Some(&["[".to_string()]));
-        let error = invalid.select(std::iter::empty()).unwrap_err();
-        assert!(error.to_string().contains("Invalid regex"), "{error}");
-    }
-
-    #[test]
-    fn cloud_variables_are_not_special_cased() {
-        let host = || {
-            [
-                ("HOME", "/home/user"),
-                ("AWS_PROFILE", "dev"),
-                ("CLOUDSDK_CORE_VERBOSITY", "debug"),
-                ("LD_PRELOAD", "/tmp/evil.so"),
-                ("HTTPS_PROXY", "http://proxy"),
-            ]
-            .into_iter()
-            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
-        };
-        let names = |policy: &ChildEnvironment| {
-            policy
-                .select(host())
-                .unwrap()
-                .into_iter()
-                .filter_map(|(key, _)| key.to_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(names(&ChildEnvironment::new(false, None)), vec!["HOME".to_string()]);
-
-        let kept = names(&ChildEnvironment::new(
-            false,
-            Some(&["^AWS_PROFILE$".to_string(), "^HTTPS_PROXY$".to_string()]),
-        ));
-        assert!(kept.contains(&"HOME".to_string()), "{kept:?}");
-        assert!(kept.contains(&"AWS_PROFILE".to_string()), "{kept:?}");
-        assert!(kept.contains(&"HTTPS_PROXY".to_string()), "{kept:?}");
-        assert!(!kept
-            .iter()
-            .any(|name| name == "LD_PRELOAD" || name == "CLOUDSDK_CORE_VERBOSITY"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn world_writable_directories_are_not_trusted() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        assert!(!TrustedBinary::is_world_writable(directory.path()));
-        let exposed = directory.path().join("exposed");
-        std::fs::create_dir(&exposed).unwrap();
-        std::fs::set_permissions(&exposed, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(TrustedBinary::is_world_writable(&exposed));
-        assert!(!TrustedBinary::is_trusted(&exposed));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symbolic_link_is_judged_by_its_target() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let binary = directory.path().join("aws-real");
-        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let link = directory.path().join("aws");
-        std::os::unix::fs::symlink(&binary, &link).unwrap();
-        assert!(!TrustedBinary::is_world_writable(&link));
-
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o757)).unwrap();
-        assert!(TrustedBinary::is_world_writable(&link));
-        assert!(TrustedBinary::is_world_writable(&directory.path().join("missing")));
-    }
-
     /// The test never collects its child before the end, as a first process that
     /// does not reap never collects an orphan.
     #[cfg(target_os = "linux")]
     #[test]
     fn stop_does_not_wait_for_a_process_that_exited_unreaped() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let target = CommandTarget::process(child.id()).unwrap();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let target = Target::process(child.id()).unwrap();
         assert!(!target.first_process().is_unreaped());
 
         let grace = std::time::Duration::from_secs(5);
         let started = std::time::Instant::now();
-        HostProcess::stop(target, grace);
+        target.stop(grace);
         assert!(started.elapsed() < grace, "waited for a process that had exited");
-        assert!(HostProcess::signal(target, 0), "`kill` no longer finds the process");
+        assert!(target.signal(0), "`kill` no longer finds the process");
         assert!(target.first_process().is_unreaped());
 
         child.wait().unwrap();
@@ -644,35 +344,35 @@ mod tests {
 
     #[test]
     fn command_targets_round_trip_and_reject_unsafe_ids() {
-        let group = CommandTarget::group(4242).unwrap();
+        let group = Target::group(4242).unwrap();
         assert_eq!(group.to_string(), "group 4242");
-        assert_eq!("group 4242".parse::<CommandTarget>().unwrap(), group);
-        assert_eq!(
-            "process 77".parse::<CommandTarget>().unwrap(),
-            CommandTarget::process(77).unwrap()
-        );
+        assert_eq!("group 4242".parse::<Target>().unwrap(), group);
+        assert_eq!("process 77".parse::<Target>().unwrap(), Target::process(77).unwrap());
 
         // 0 would address secenv's own group, 1 is init, and a negative id is a group.
-        assert!(CommandTarget::process(0).is_none());
-        assert!(CommandTarget::group(1).is_none());
-        assert!(CommandTarget::process(u32::MAX).is_none());
+        assert!(Target::process(0).is_none());
+        assert!(Target::group(1).is_none());
+        assert!(Target::process(u32::MAX).is_none());
         for invalid in ["none", "group 0", "process -5", "thread 9", "group"] {
-            assert!(invalid.parse::<CommandTarget>().is_err(), "{invalid}");
+            assert!(invalid.parse::<Target>().is_err(), "{invalid}");
         }
     }
 
-    #[cfg(all(test, unix))]
     #[test]
-    fn removes_environment_variables_from_child_processes() {
-        let sources = SecretSources::from_pairs(vec![("SECENV_TEST_SEALED_SECRET".to_string(), "secret".to_string())]);
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "[ -z \"${SECENV_TEST_SEALED_SECRET+x}\" ]"])
-            .env("SECENV_TEST_SEALED_SECRET", "must-not-leak");
+    fn stop_signals_report_the_code_a_shell_would() {
+        assert_eq!(StopSignal::Hangup.exit_code(), 129);
+        assert_eq!(StopSignal::Interrupt.exit_code(), 130);
+        assert_eq!(StopSignal::Quit.exit_code(), 131);
+        assert_eq!(StopSignal::Terminate.exit_code(), 143);
+    }
 
-        ChildEnvironment::new(true, None)
-            .apply(&mut command, std::iter::empty(), &sources)
-            .unwrap();
-        assert!(command.status().expect("failed to run test command").success());
+    #[test]
+    fn startup_is_handed_out_once() {
+        // Another test, or nobody, may hold the first one. A second is never handed out.
+        {
+            let _first = Startup::take();
+            assert!(Startup::take().is_none());
+        }
+        assert!(Startup::take().is_none());
     }
 }

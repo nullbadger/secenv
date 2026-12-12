@@ -1,0 +1,18 @@
+[book]
+title = "secenv handbook"
+description = "Using secenv, how it handles secrets, and the evidence behind its security claims."
+language = "en"
+src = "."
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+# Keep README.html addressable by links in other chapters. mdBook also writes
+# the first chapter to index.html for the site root.
+use-default-preprocessors = false
+
+[preprocessor.links]
+
+[output.html]
+no-section-label = true
+additional-css = ["handbook.css"]
