@@ -53,14 +53,14 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 
 1. Old metadata points to a former account. If control of the old address changes, users may install an unrelated build. [X9](../assurance/evidence.md#x9) found a redirect and a 404, not proof that registration is possible.
 2. An unreviewed dependency update introduces compromised code. A lockfile limits drift but cannot assess upstream changes or alert on advisories.
-3. A release is built from a tree with uncommitted changes, with whatever toolchain is `stable` that day, and without `--locked`. Binaries say `0.0.0`. Tags and hash files are not signed.
+3. GitHub assets can be built before the clean-tree check, with whatever toolchain is `stable` that day, and without `--locked`. Binaries say `0.0.0`. SSH signatures on the assets and tag do not bind them to the separately published crate. Hash files are unsigned.
 
 **Impact:** The binary sees every secret and runs with the operator's rights on every machine that installs it. **Reach:** every user who installs from the affected source
 
 **Likelihood:** Published links rely on hosting-provider redirects. Release and dependency review have several independent gaps. Name reuse and install frequency are UNVERIFIED.
 
-- **Evidence:** [F19](../assurance/findings.md#f19), [F25](../assurance/findings.md#f25), [F26](../assurance/findings.md#f26) ([X9](../assurance/evidence.md#x9), [X30](../assurance/evidence.md#x30), [X4](../assurance/evidence.md#x4)). Not changed on 2026-12-12.
-- **Existing controls:** `Cargo.lock`. `.github/dependabot.yaml` exists. Whether it runs is UNVERIFIED.
+- **Evidence:** [F19](../assurance/findings.md#f19), [F25](../assurance/findings.md#f25), [F26](../assurance/findings.md#f26) ([X9](../assurance/evidence.md#x9), [X30](../assurance/evidence.md#x30), [X4](../assurance/evidence.md#x4)).
+- **Existing controls:** `Cargo.lock`, a clean-tree check before crates.io packaging, and [SSH signing and verification](../maintaining.md#ssh-signatures-for-github-releases) for GitHub assets and tags. `.github/dependabot.yaml` exists. Whether it runs is UNVERIFIED.
 - **Further work:** [M-027](treatment.md#m-027), [M-028](treatment.md#m-028)
 - **Detection:** An advisory check in CI. A watch on the old account name. A comparison of a rebuilt binary with the released one.
 - **References:** CWE-494, CWE-1104. ATT&CK T1195.001, T1195.002

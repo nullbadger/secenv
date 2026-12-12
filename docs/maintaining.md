@@ -17,6 +17,33 @@ The book lives in `docs/`. `docs/book.toml` configures mdBook and `docs/SUMMARY.
 cargo test --locked the_complete_examples_of_the_readme_load
 ```
 
+## Publish to crates.io only
+
+Commit the reviewed changes first. `release:cratesio` builds and tests locally, then packages the crate from a clean `HEAD`. It sets the version in a temporary copy of the workspace manifest. Choose an unpublished version. For example:
+
+```sh
+neomake plan -n release:cratesio -aversion=0.4.0 -adry=true | neomake execute --no-tui
+```
+
+After the dry run succeeds, authenticate with `cargo login` if needed and publish:
+
+```sh
+neomake plan -n release:cratesio -aversion=0.4.0 -adry=false | neomake execute --no-tui
+```
+
+This target uses Cargo registry authentication. It skips GitHub assets, SSH signing, tags and pushes. Select the exact node rather than all `release:` nodes.
+
+## SSH signatures for GitHub releases
+
+`release:github` uses Git's SSH signing configuration: `gpg.format=ssh`, `user.signingkey` (a key file, or a public key with its private key available through the agent), and `gpg.ssh.program` (defaults to `ssh-keygen`). Asset verification uses `user.email` as the principal and `gpg.ssh.allowedSignersFile` as the trust list. If the list restricts namespaces, allow `secenv-release` for assets and `git` for tags. A GitHub dry run still signs and verifies assets.
+
+Verify a downloaded asset using an independently trusted allowed-signers file and the expected maintainer identity:
+
+```sh
+ssh-keygen -Y verify -f "$ALLOWED_SIGNERS" -I "$MAINTAINER_EMAIL" \
+  -n secenv-release -s "$ASSET.sig" < "$ASSET"
+```
+
 ## One home for each fact
 
 | Change | Update |
