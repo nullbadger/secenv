@@ -13,7 +13,7 @@ Owner is the maintainer unless otherwise specified. Effort: S = local change, M 
 | <a id="m-005"></a>M-005 | [T-005](storage.md#t-005), [T-006](storage.md#t-006), [T-020](platform.md#t-020) | prevent | `journal`: verify state directory, enforce absolute paths and permission bits, isolate unreadable journals during recovery | [C-012](controls.md#c-012), [C-015](controls.md#c-015) | M | done | [REQ-005](requirements.md#req-005) |
 | <a id="m-006"></a>M-006 | [T-020](platform.md#t-020) | prevent | `child`: spawn candidates by path and preserve argument zero, search order and script behavior | [C-017](controls.md#c-017) on macOS and Linux | M | done | [REQ-006](requirements.md#req-006) |
 | <a id="m-007"></a>M-007 | [T-014](identity.md#t-014), [T-020](platform.md#t-020) | prevent | `auth`: require a usable, cost-bounded Argon2id verifier before prompting | [C-023](controls.md#c-023), malformed salt and parameter tests | S | done | [REQ-007](requirements.md#req-007) |
-| <a id="m-008"></a>M-008 | [T-002](execution.md#t-002), [T-011](execution.md#t-011) | prevent | `sealed`: reject malformed marker-like strings and algorithm mismatches | [C-019](controls.md#c-019), [C-020](controls.md#c-020) | S | done | [REQ-008](requirements.md#req-008) |
+| <a id="m-008"></a>M-008 | [T-002](execution.md#t-002), [T-011](execution.md#t-011), [T-014](identity.md#t-014), [T-015](identity.md#t-015) | prevent | `sealed`: reject malformed markers and algorithm mismatches. Encrypt the inner payload with the profile password when required. Refuse downgrade and require explicit migration | [C-019](controls.md#c-019), [C-020](controls.md#c-020), [X53](../assurance/evidence.md#x53) | M | done | [REQ-008](requirements.md#req-008) |
 | <a id="m-009"></a>M-009 | [T-001](execution.md#t-001), [T-018](execution.md#t-018), [T-020](platform.md#t-020) | prevent | `provider`: validate argument shape and GCP version agreement. Bound accepted decoded responses | [C-007](controls.md#c-007), [C-025](controls.md#c-025) | S | done | [REQ-009](requirements.md#req-009) |
 | <a id="m-010"></a>M-010 | [T-001](execution.md#t-001), [T-017](execution.md#t-017) | prevent | `ssh::pkcs11`: require an absolute module path and parse selectors at load. Does not authenticate library code | [C-027](controls.md#c-027) | S | done | [REQ-010](requirements.md#req-010) |
 | <a id="m-011"></a>M-011 | [T-004](storage.md#t-004), [T-022](storage.md#t-022), [T-024](platform.md#t-024) | prevent | `cli`: validated command-only options, JSON Pointer syntax, no print with files, no NUL in process values. Exclusive create for `init` | [C-024](controls.md#c-024), [C-026](controls.md#c-026), CLI tests | M | done | [REQ-011](requirements.md#req-011) |
@@ -58,8 +58,8 @@ The first column of measures lists changes in this tree. Other pre-existing cont
 | [T-011](execution.md#t-011) | [M-001](#m-001), [M-008](#m-008) | [M-026](#m-026) |
 | [T-012](identity.md#t-012) | [M-001](#m-001) | [M-030](#m-030) |
 | [T-013](platform.md#t-013) | [M-012](#m-012) | [M-025](#m-025) |
-| [T-014](identity.md#t-014) | [M-007](#m-007) | [M-039](#m-039) |
-| [T-015](identity.md#t-015) | — | [M-029](#m-029) |
+| [T-014](identity.md#t-014) | [M-007](#m-007), [M-008](#m-008) | [M-039](#m-039) |
+| [T-015](identity.md#t-015) | [M-008](#m-008) | [M-029](#m-029) |
 | [T-016](platform.md#t-016) | [M-012](#m-012) | [M-027](#m-027), [M-028](#m-028) |
 | [T-017](execution.md#t-017) | [M-010](#m-010) | [M-020](#m-020), [M-021](#m-021), [M-038](#m-038) |
 | [T-018](execution.md#t-018) | [M-009](#m-009) | [M-021](#m-021), [M-020](#m-020) |
@@ -115,7 +115,7 @@ No acceptance is approved. Proposed exceptions apply only to trusted, single-use
 
 | ID | Acceptor | Rationale and residual risk | Review by |
 |---|---|---|---|
-| [T-014](identity.md#t-014) | Product owner | Local gates prevent mistakes, but someone who can already use a key can skip the binary. Do not promise independent access control. Reopen for centrally enforced access or unattended use | 2027-06-30 |
+| [T-014](identity.md#t-014) | Product owner | Password encryption applies to wrapped markers. OS checks and checks on other sources remain local. Revisit if a deployment requires independent authorization, password recovery or unattended use | 2027-06-30 |
 | [T-021](identity.md#t-021) | Security owner | The same OS account is already trusted with usable keys. Zeroization does not erase initial environment pages, swap, copies in dependencies or kernel artifacts. Reopen for shared users, long-lived processes or forensic-erasure requirements | 2027-06-30 |
 
 ## 3.5 Transferred risks

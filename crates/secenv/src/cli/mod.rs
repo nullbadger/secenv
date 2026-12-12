@@ -2,6 +2,7 @@
 //! does it.
 
 mod init;
+mod password;
 mod reference;
 mod seal;
 mod unlock;
@@ -11,7 +12,6 @@ mod end_to_end;
 
 use {
     crate::{
-        auth::PasswordVerifier,
         environment::Sources,
         manifest::{Manifest, Selected},
         process::{Host, Startup},
@@ -20,7 +20,6 @@ use {
     anyhow::{Context, Result},
     path_clean::PathClean,
     std::{
-        io::Write,
         path::{Path, PathBuf},
         process::ExitCode,
     },
@@ -34,8 +33,7 @@ pub(crate) enum Command {
     Unlock(unlock::Unlock),
     Seal(seal::Seal),
     Init(init::Init),
-    /// Print an Argon2id verifier for `profiles.<name>.auth.password`.
-    AuthPassword,
+    AuthPassword(password::Request),
     /// Internal. secenv starts this as a second process. It undoes `journal` if
     /// the first process is killed.
     CleanupGuard {
@@ -75,8 +73,10 @@ impl Command {
                 let (selected, sources) = Self::profile(&mut matches, startup)?;
                 Ok(Self::Seal(seal::Seal::new(selected, request, password, sources)))
             },
-            | "auth" => match matches.subcommand_name() {
-                | Some("password") => Ok(Self::AuthPassword),
+            | "auth" => match matches.remove_subcommand() {
+                | Some((name, matches)) if name == "password" => {
+                    Ok(Self::AuthPassword(password::Request::parse(matches)?))
+                },
                 | _ => anyhow::bail!("unknown auth command"),
             },
             | "init" => Ok(Self::Init(init::Init::parse(&mut matches)?)),
@@ -94,7 +94,7 @@ impl Command {
             | Self::Unlock(unlock) => return unlock.run(startup),
             | Self::Seal(seal) => seal.run()?,
             | Self::Init(init) => init.run()?,
-            | Self::AuthPassword => Self::print_verifier()?,
+            | Self::AuthPassword(request) => request.run()?,
             | Self::CleanupGuard { journal } => Self::guard(&journal)?,
         }
         Ok(ExitCode::SUCCESS)
@@ -111,16 +111,6 @@ impl Command {
         #[cfg(not(unix))]
         let _ = abandoned;
         Project::recover_journal(journal)
-    }
-
-    /// The verifier goes to stdout alone, so it can be piped. secenv does not
-    /// rewrite the config.
-    fn print_verifier() -> Result<()> {
-        let verifier = PasswordVerifier::prompt_new()?;
-        Host::report(format_args!(
-            "Paste this verifier into profiles.<name>.auth.password. secenv does not rewrite the config."
-        ));
-        writeln!(std::io::stdout().lock(), "{}", verifier.as_str()).context("Failed to write profile password verifier")
     }
 
     /// The profile that `--config` and `--profile` name, and the secret-source
@@ -185,9 +175,7 @@ impl Command {
                     .about("Profile authentication helpers.")
                     .subcommand_required(true)
                     .arg_required_else_help(true)
-                    .subcommand(
-                        clap::Command::new("password").about("Print an Argon2id verifier for a profile password."),
-                    ),
+                    .subcommand(password::Request::definition()),
             )
             .subcommand(init::Init::definition())
     }
@@ -211,7 +199,7 @@ impl Command {
         clap::Arg::new("password")
             .long("password")
             .value_name("PASSWORD")
-            .help("Profile password required by auth.password; not a sealed-value passphrase")
+            .help("Profile password for authentication and additional encryption of sealed values")
     }
 
     /// An output directory for generated reference files.
@@ -240,7 +228,12 @@ mod tests {
         assert!(Command::definition().try_get_matches_from(["secenv", "auth"]).is_err());
         assert!(Command::definition()
             .try_get_matches_from(["secenv", "auth", "password"])
-            .is_ok());
+            .is_err());
+        for action in ["set", "unset"] {
+            assert!(Command::definition()
+                .try_get_matches_from(["secenv", "auth", "password", action])
+                .is_ok());
+        }
     }
 
     /// The guard is started by secenv with exactly these words.

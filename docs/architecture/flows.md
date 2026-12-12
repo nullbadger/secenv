@@ -70,10 +70,13 @@ For each write, `Restorer` records the undo first. The first write creates a loc
 
 ```text
 TB-1   (profile) → [gate] → [select configured source and recipient]
-TB-7   stdin or VALUE ─────────┐
-TB-1   (source) → JSON Pointer ┴→ [seal string] → marker → stdout
-                                    ↓ only with --path
-                            (rewritten JSON source, TB-4)
+TB-7   stdin or VALUE ───────────┐
+TB-1   (source) → JSON Pointer ──┴→ [encrypt string with entry key] ────┐
+TB-1   --wrap → (existing marker) → [verify and keep entry marker] ─────┤
+                              [encrypt entire marker if password set] ←┘
+                                                      ↓
+                               (JSON source, TB-4) ← marker → stdout
+                                  only with --path
 ```
 
 A template is named by its output but `--path` changes its source. Path sealing persists the edit. It does not use the temporary rendering undo protocol. An earlier descriptor can still refer to the old plaintext inode.
@@ -96,10 +99,26 @@ The accepted stdout size is checked after collection. Helper time and peak memor
 [profile, TB-1] → [check supplied password is applicable]
                   → [system authentication if enabled, TB-7]
                   → [verify profile password if configured, TB-7]
+                  → [session: SSH keyring + verified password if set]
                   → [resolve keys]
+sealed marker     → [check protection] → [open envelope if present]
+                  → [require one entry marker with the expected algorithm]
+                  → [decrypt with entry key] → plaintext
 ```
 
-All requested checks must pass. A failed system check stops before a password prompt. Neither check is a cryptographic condition on the underlying key.
+All requested checks must pass. A failed system check stops before a password prompt. The system check stays local. The password itself protects the envelope. The PHC verifier is never an encryption key. Unlock drops the session before launching a command or printing exports. See [ADR 0009](../decisions/0009-password.md).
+
+### L2 · Password update
+
+```text
+config + profile → [OS check if required] → [verify current password if set]
+  terminal or explicit stdin → [set: new password and verifier / unset: remove]
+  (config, files, template sources) → [transform outer layers in memory]
+      → [validate edits] → [journal original before each replacement]
+      → [publish sealed sources, then config] → [commit or undo]
+```
+
+These edits preserve entry encryption. The journal can hold older key-only copies and literal config values. See [ADR 0011](../decisions/0011-password-updates.md).
 
 ### L2 · Print mode and unattended use
 
@@ -144,13 +163,13 @@ The build and archive paths can diverge. A signature checks the bytes that were 
 | <a id="tu-012"></a>TU-012 | secenv `--[environment, argv, signals]-->` command | [TB-2](trust.md#tb-2) | [AS-01](trust.md#as-01), [AS-07](trust.md#as-07) |
 | <a id="tu-013"></a>TU-013 | Command `--[rename, replace, copy, commit]-->` project directory | [TB-2](trust.md#tb-2), [TB-4](trust.md#tb-4) | [AS-01](trust.md#as-01) |
 | <a id="tu-014"></a>TU-014 | Terminal or supervisor `--[signals]-->` secenv and command | [TB-2](trust.md#tb-2) | [AS-07](trust.md#as-07) |
-| <a id="tu-015"></a>TU-015 | Person `--[passphrase, PIN, password at /dev/tty]-->` secenv | [TB-7](trust.md#tb-7) | [AS-02](trust.md#as-02) |
+| <a id="tu-015"></a>TU-015 | Person `--[passphrase, PIN, password at /dev/tty]-->` secenv. For password updates, an explicit non-terminal input can supply the passwords | [TB-7](trust.md#tb-7), [TB-6](trust.md#tb-6) | [AS-02](trust.md#as-02) |
 | <a id="tu-016"></a>TU-016 | secenv `--[reason text]-->` OS authentication `--[yes or no]-->` secenv | [TB-7](trust.md#tb-7) | [AS-02](trust.md#as-02) |
 | <a id="tu-017"></a>TU-017 | secenv `--[PIN, ciphertext]-->` PKCS#11 module `--[file key]-->` secenv | [TB-8](trust.md#tb-8) | [AS-02](trust.md#as-02) |
 | <a id="tu-018"></a>TU-018 | secenv `--[export lines, markers]-->` stdout `-->` shell, pipe, CI log | [TB-2](trust.md#tb-2) | [AS-01](trust.md#as-01) |
 | <a id="tu-019"></a>TU-019 | secenv `--[errors, warnings]-->` stderr `-->` terminal, CI log | [TB-2](trust.md#tb-2) | [AS-01](trust.md#as-01), [AS-02](trust.md#as-02) |
 | <a id="tu-020"></a>TU-020 | argv `--[--password, VALUE]-->` secenv, visible in process listings and shell history | [TB-6](trust.md#tb-6) | [AS-02](trust.md#as-02), [AS-01](trust.md#as-01) |
-| <a id="tu-021"></a>TU-021 | Plaintext `--[seal]-->` marker `-->` repository | [TB-1](trust.md#tb-1) | [AS-01](trust.md#as-01), [AS-03](trust.md#as-03) |
+| <a id="tu-021"></a>TU-021 | Plaintext `--[seal]-->` marker `-->` repository. Password changes rewrite the verifier and outer protection in the repository | [TB-1](trust.md#tb-1) | [AS-01](trust.md#as-01), [AS-03](trust.md#as-03) |
 | <a id="tu-022"></a>TU-022 | Release process `--[binary, crate]-->` user | [TB-10](trust.md#tb-10) | [AS-09](trust.md#as-09) |
 | <a id="tu-023"></a>TU-023 | Registry `--[339 packages]-->` build | [TB-10](trust.md#tb-10) | [AS-09](trust.md#as-09) |
 | <a id="tu-024"></a>TU-024 | Confined tool or agent `--[edits]-->` checkout or state directory `-->` later secenv run | [TB-11](trust.md#tb-11) | [AS-07](trust.md#as-07), [AS-08](trust.md#as-08) |

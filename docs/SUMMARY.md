@@ -23,6 +23,9 @@
   - [0006 · Cloud provider processes](decisions/0006-providers.md)
   - [0007 · Independent input approval](decisions/0007-approval.md)
   - [0008 · Non-persistent delivery](decisions/0008-delivery.md)
+  - [0009 · Profile password encryption](decisions/0009-password.md)
+  - [0010 · Nested sealed markers](decisions/0010-nested-markers.md)
+  - [0011 · Password updates](decisions/0011-password-updates.md)
 
 # Threat model
 

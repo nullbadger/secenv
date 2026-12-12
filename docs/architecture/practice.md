@@ -17,7 +17,7 @@ The decision turns on the consumer interface and the storage requirement. `0600`
 
 ## Confidentiality, origin and freshness
 
-The [age format](https://age-encryption.org/v1) protects encrypted content. A recipient public key is sufficient to create new ciphertext. Successful decryption cannot establish which contributor supplied a value. A shared passphrase likewise identifies no individual author.
+The [age format](https://age-encryption.org/v1) protects encrypted content. A recipient public key is sufficient to create an age ciphertext. [Profile encryption](../decisions/0009-password.md) additionally requires the password to produce a valid envelope. A shared password identifies no individual author. Neither layer detects replay under the same credentials.
 
 For multi-writer deployments, verify a signature against an independently trusted signer. Cover the intended profile, field, recipient and surrounding policy as well as the ciphertext. Authenticate the context of each entry. A previous valid signature can still be replayed; rollback resistance requires independent state about the minimum accepted generation. These controls have distinct test cases in [REQ-020](../security/requirements.md#req-020) and [REQ-022](../security/requirements.md#req-022).
 

@@ -34,6 +34,7 @@ hocon = { version = "0.9", default-features = false, features = ["serde-support"
 anyhow = "1.0.103"
 path-clean = "1.0.1"
 rpassword = "7.4"
+rustix = { version = "1", features = ["termios"] }
 base64 = "0.22"
 tempfile = "3.21"
 regex = "1.11"

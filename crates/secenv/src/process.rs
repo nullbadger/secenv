@@ -73,10 +73,49 @@ impl Host {
                 "unit tests have no terminal",
             ))
         }
-        #[cfg(not(test))]
+        #[cfg(all(not(test), unix))]
+        {
+            Prompt::open()?.read(prompt)
+        }
+        #[cfg(all(not(test), not(unix)))]
         {
             rpassword::prompt_password(prompt).map(zeroize::Zeroizing::new)
         }
+    }
+}
+
+/// Disable echo *before* showing the prompt. A fast terminal client can
+/// otherwise echo its response between printing the prompt and starting a read.
+#[cfg(all(not(test), unix))]
+struct Prompt {
+    terminal: std::fs::File,
+    original: rustix::termios::Termios,
+}
+
+#[cfg(all(not(test), unix))]
+impl Prompt {
+    fn open() -> std::io::Result<Self> {
+        use rustix::termios::{self, LocalModes, OptionalActions};
+        let terminal = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        let original = termios::tcgetattr(&terminal)?;
+        let mut hidden = original.clone();
+        hidden.local_modes.remove(LocalModes::ECHO);
+        hidden.local_modes.insert(LocalModes::ECHONL);
+        termios::tcsetattr(&terminal, OptionalActions::Now, &hidden)?;
+        Ok(Self { terminal, original })
+    }
+
+    fn read(&self, prompt: &str) -> std::io::Result<zeroize::Zeroizing<String>> {
+        let mut reader = std::io::BufReader::new(&self.terminal);
+        rpassword::prompt_password_from_bufread(&mut reader, &mut &self.terminal, prompt).map(zeroize::Zeroizing::new)
+    }
+}
+
+#[cfg(all(not(test), unix))]
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        use rustix::termios::{self, OptionalActions};
+        let _ = termios::tcsetattr(&self.terminal, OptionalActions::Now, &self.original);
     }
 }
 

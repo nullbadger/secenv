@@ -34,8 +34,8 @@ Impact letters: c confidentiality, i integrity, a availability. `tenancy_breach`
 |---|---|---|
 | [T-009](identity.md#t-009) | Medium | Another user of the host reads a secret or a key while secenv runs |
 | [T-012](identity.md#t-012) | Medium | A secret reaches a log through an error message or through output |
-| [T-014](identity.md#t-014) | Medium | The profile gate is skipped or guessed |
-| [T-015](identity.md#t-015) | Medium | One leaked key opens everything that was ever sealed to it |
+| [T-014](identity.md#t-014) | Medium | Local checks are bypassed or a profile password is guessed |
+| [T-015](identity.md#t-015) | Medium | Leaked credentials expose current and historical values |
 | [T-021](identity.md#t-021) | Low | A secret stays readable in memory longer than it is needed |
 | [T-027](identity.md#t-027) | Medium | Material of one profile, or of the host session, reaches the command of another |
 

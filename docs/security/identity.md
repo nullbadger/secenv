@@ -67,7 +67,7 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 
 <a id="t-014"></a>
 
-## T-014 · The profile gate is skipped or guessed
+## T-014 · Local checks are bypassed or a profile password is guessed
 
 **Medium** · Likelihood H · Impact c: L, i: L, a: L · STRIDE S, E · Domains I, H
 
@@ -81,24 +81,24 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 
 **Scenario (any one)**
 
-1. Remove `auth` from the config. This needs the access of [T-001](execution.md#t-001).
-2. Use the key without secenv: `age -d -i <key>`.
-3. Guess a weak profile password offline against the verifier in the repository (Argon2id, 19 MiB, 2 passes).
+1. Remove `auth` from the config. This can skip local checks for other sources or weaken a future seal. It cannot open a password-wrapped marker.
+2. Use the entry key on a key-only version of the secret in history. Migration does not revoke earlier copies.
+3. Guess a weak profile password offline against either the verifier or an envelope. A holder of the entry key can then open protected markers. Password reuse can collapse both requirements into a single guess.
 4. On Linux, satisfy `auth.system` with the account password from any terminal. It is the `sudo` PAM stack, not a presence check.
 
-**Impact:** The gate is a reminder on the operator's own machine. The protection of a value is its key. **Reach:** one profile
+**Impact:** Bypassing the local check alone does not expose wrapped plaintext. A compromise of both required secrets exposes the values described in [T-015](#t-015). **Reach:** one profile or others reusing the same credentials
 
-**Likelihood:** By design. The README says that the gates are advisory.
+**Likelihood:** The rating covers the easy local bypass on key-only sources. Guessing a strong independent password is a separate, less likely path. Deployment password strength is unknown.
 
-- **Evidence:** [F16](../assurance/findings.md#f16), [L25](../assurance/findings.md#l25)
-- **Existing controls:** [C-023](controls.md#c-023)
+- **Evidence:** [F16](../assurance/findings.md#f16), [L25](../assurance/findings.md#l25), [X53](../assurance/evidence.md#x53)
+- **Existing controls:** [C-023](controls.md#c-023), [C-019](controls.md#c-019). [ADR 0009](../decisions/0009-password.md) requires both secrets on protected markers.
 - **Further work:** [M-039](treatment.md#m-039)
 - **Detection:** none
 - **References:** CWE-602
 
 <a id="t-015"></a>
 
-## T-015 · One leaked key opens everything that was ever sealed to it
+## T-015 · Leaked credentials expose current and historical values
 
 **Medium** · Likelihood L · Impact c: H, i: L, a: L · STRIDE I · Domains K, H
 
@@ -108,7 +108,7 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 
 **Assets:** [AS-02](../architecture/trust.md#as-02), [AS-01](../architecture/trust.md#as-01)
 
-**Preconditions:** A copy of a private key or a passphrase: a shared team key, a CI variable, a backup.
+**Preconditions:** A copy of a private key or a passphrase from a shared team key, a CI variable or a backup. Wrapped ciphertext also requires the profile password or a previously saved copy of the inner ciphertext.
 
 **Scenario**
 
@@ -118,9 +118,9 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 
 **Variant:** keep the ciphertext and break the public-key scheme later. The SSH recipient type is not post-quantum.
 
-**Impact:** All profiles that share the key, back to the first commit. **Reach:** every value sealed to the key
+**Impact:** A credential remains exposed if any historical copy opens with the leaked material. **Reach:** profiles and revisions that share those credentials
 
-**Likelihood:** It needs a key copy. One recipient per value pushes teams towards a shared key, and there is no rotation tool.
+**Likelihood:** It needs a key copy. One recipient per value pushes teams towards a shared key. [Password rotation](../decisions/0011-password-updates.md) changes outer encryption only. Previous credentials can still open historical copies, including old config and source bytes in an interrupted password update's journal.
 
 - **Evidence:** [F15](../assurance/findings.md#f15), [L29](../assurance/findings.md#l29)
 - **Existing controls:** [C-019](controls.md#c-019). An entry can have its own key.
@@ -175,7 +175,7 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 **Scenario (any one)**
 
 1. `inherit = true` in a low-trust profile passes cloud credentials, tokens, and the SSH agent socket of the session to its command.
-2. Development and production share one key. A production marker copied into the development profile is decrypted there (with [T-002](execution.md#t-002)).
+2. Development and production share the same key and protection policy, including any profile password. A production marker copied into the development profile is decrypted there (with [T-002](execution.md#t-002)).
 3. An explicit profile variable reads key material from a file or store and exposes it to a command. Reusing a source name alone does not restore the captured host value.
 
 **Impact:** A command of a low-trust profile holds credentials that were meant for another. **Reach:** one operator

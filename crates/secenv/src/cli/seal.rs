@@ -7,8 +7,7 @@ use {
         environment::{Name, Sources},
         manifest::{Location, Selected, Variable, MAX_SECRET_BYTES},
         render::{Project, Setup},
-        sealed::Pointer,
-        ssh::Keyring,
+        sealed::{Edit, Pointer},
     },
     anyhow::{Context, Result},
     std::io::{IsTerminal, Read, Write},
@@ -57,16 +56,20 @@ impl Plaintext {
     }
 }
 
+pub(super) enum VariableInput {
+    Seal(Plaintext),
+    Wrap,
+}
+
 /// What is sealed. A JSON Pointer goes with a document only, and a document
 /// that is rewritten takes no value from outside.
 pub(super) enum Request {
-    /// The string at `pointer` in the sealed document `file` is replaced by its
-    /// marker, and the document is rewritten.
-    Pointer { file: Location, pointer: Pointer },
+    /// One selected string is replaced and the document is rewritten.
+    Pointer { file: Location, edit: Edit },
     /// A marker for the sealed document `file` is printed.
     Document { file: Location, plaintext: Plaintext },
     /// A marker for the sealed variable `name` is printed.
-    Variable { name: Name, plaintext: Plaintext },
+    Variable { name: Name, input: VariableInput },
 }
 
 impl Request {
@@ -75,15 +78,24 @@ impl Request {
         let name = matches.remove_one::<Name>("environment_variable");
         let pointer = matches.remove_one::<Pointer>("path");
         let value = matches.remove_one::<String>("value");
-        match (file, name, pointer, value) {
-            | (Some(file), None, Some(pointer), None) => Ok(Self::Pointer { file, pointer }),
-            | (Some(file), None, None, value) => Ok(Self::Document {
+        let wrap = matches.get_flag("wrap");
+        match (file, name, pointer, value, wrap) {
+            | (Some(file), None, Some(pointer), None, wrap) => Ok(Self::Pointer {
+                file,
+                edit: if wrap { Edit::Wrap(pointer) } else { Edit::Seal(pointer) },
+            }),
+            | (Some(_), None, None, _, true) => anyhow::bail!("--wrap with --for requires --path"),
+            | (Some(file), None, None, value, false) => Ok(Self::Document {
                 file,
                 plaintext: value.into(),
             }),
-            | (None, Some(name), None, value) => Ok(Self::Variable {
+            | (None, Some(name), None, None, true) => Ok(Self::Variable {
                 name,
-                plaintext: value.into(),
+                input: VariableInput::Wrap,
+            }),
+            | (None, Some(name), None, value, false) => Ok(Self::Variable {
+                name,
+                input: VariableInput::Seal(value.into()),
             }),
             // The definition lets none of these through.
             | _ => anyhow::bail!("Use --for with a VALUE or with --path, or --env-var with a VALUE"),
@@ -129,6 +141,15 @@ impl Seal {
                     .help("RFC 6901 JSON Pointer to replace in the configured source document"),
             )
             .arg(
+                clap::Arg::new("wrap")
+                    .long("wrap")
+                    .action(clap::ArgAction::SetTrue)
+                    .conflicts_with("value")
+                    .help(
+                        "Verify an existing marker and add auth.password protection (--env-var or --for with --path)",
+                    ),
+            )
+            .arg(
                 clap::Arg::new("value")
                     .value_name("VALUE")
                     .conflicts_with("path")
@@ -164,8 +185,19 @@ impl Seal {
             profile,
             directory,
         } = self.selected;
-        profile.auth.enforce(&profile_name, Operation::Seal, self.password)?;
-        let keyring = Keyring::default();
+        let mut session = profile.auth.enforce(&profile_name, Operation::Seal, self.password)?;
+        if matches!(
+            self.request,
+            Request::Pointer {
+                edit: Edit::Wrap(_),
+                ..
+            } | Request::Variable {
+                input: VariableInput::Wrap,
+                ..
+            }
+        ) {
+            session.wrapping_keys()?;
+        }
         let (sources, policy) = (&self.sources, &profile.env.policy);
         // A document is checked against the project it is in. A variable is not in one.
         let project = || {
@@ -176,23 +208,27 @@ impl Seal {
         };
 
         let marker = match self.request {
-            | Request::Pointer { file, pointer } => {
-                project()?.seal_path(&profile.sealed, &file, &pointer, &keyring, sources, policy)?
+            | Request::Pointer { file, edit } => {
+                project()?.seal_path(&profile.sealed, &file, &edit, &mut session, sources, policy)?
             },
             | Request::Document { file, plaintext } => {
                 let plaintext = plaintext.read()?;
-                project()?.seal_value(&profile.sealed, &file, &plaintext, &keyring, sources, policy)?
+                project()?.seal_value(&profile.sealed, &file, &plaintext, &session, sources, policy)?
             },
-            | Request::Variable { name, plaintext } => {
+            | Request::Variable { name, input } => {
                 let variable = profile.env.vars.get(&name).with_context(|| {
                     format!("Environment variable '{name}' is not configured in profile '{profile_name}'")
                 })?;
                 let Variable::Sealed(value) = variable else {
                     anyhow::bail!("Environment variable '{name}' is not configured as a sealed value");
                 };
-                value
-                    .seal(&plaintext.read()?, &keyring, sources, policy, &directory)
-                    .with_context(|| format!("Failed to seal environment variable '{name}'"))?
+                match input {
+                    | VariableInput::Seal(plaintext) => {
+                        value.seal(&plaintext.read()?, &session, sources, policy, &directory)
+                    },
+                    | VariableInput::Wrap => value.wrap(&mut session, sources, policy, &directory),
+                }
+                .with_context(|| format!("Failed to seal environment variable '{name}'"))?
             },
         };
         writeln!(std::io::stdout().lock(), "{marker}").context("Failed to write sealed marker")
@@ -227,7 +263,10 @@ mod tests {
         assert_eq!(file.to_string(), "./application.conf");
         assert_eq!(plaintext.direct(), Some("password"));
 
-        let Request::Variable { name, plaintext } = Request::of(&["--env-var", "DATABASE_PASSWORD", "password"])?
+        let Request::Variable {
+            name,
+            input: VariableInput::Seal(plaintext),
+        } = Request::of(&["--env-var", "DATABASE_PASSWORD", "password"])?
         else {
             anyhow::bail!("expected a variable request");
         };
@@ -242,7 +281,11 @@ mod tests {
             anyhow::bail!("expected a document request");
         };
         assert!(matches!(plaintext, Plaintext::Stdin));
-        let Request::Variable { plaintext, .. } = Request::of(&["--env-var", "TOKEN"])? else {
+        let Request::Variable {
+            input: VariableInput::Seal(plaintext),
+            ..
+        } = Request::of(&["--env-var", "TOKEN"])?
+        else {
             anyhow::bail!("expected a variable request");
         };
         assert!(matches!(plaintext, Plaintext::Stdin));
@@ -251,8 +294,10 @@ mod tests {
 
     #[test]
     fn a_pointer_goes_with_a_document_and_takes_no_value() -> Result<()> {
-        let Request::Pointer { file, pointer } =
-            Request::of(&["--for", "./application.conf", "--path", "/database/password"])?
+        let Request::Pointer {
+            file,
+            edit: Edit::Seal(pointer),
+        } = Request::of(&["--for", "./application.conf", "--path", "/database/password"])?
         else {
             anyhow::bail!("expected a pointer request");
         };
@@ -271,6 +316,8 @@ mod tests {
                 "/database/password",
             ][..],
             &["--env-var", "DATABASE_PASSWORD", "--path", "/password"],
+            &["--wrap", "--for", "./application.conf"],
+            &["--wrap", "--env-var", "TOKEN", "plaintext"],
             &["--path", "/password"],
             &["--for", "./application.conf", "--env-var", "DATABASE_PASSWORD"],
             &["--file", "./application.conf"],
@@ -306,7 +353,11 @@ mod tests {
             Command::password(&mut matches).as_deref().map(String::as_str),
             Some("profile-secret")
         );
-        let Request::Variable { plaintext, .. } = Request::parse(&mut matches)? else {
+        let Request::Variable {
+            input: VariableInput::Seal(plaintext),
+            ..
+        } = Request::parse(&mut matches)?
+        else {
             anyhow::bail!("expected a variable request");
         };
         assert_eq!(plaintext.direct(), Some("sealed-value"));

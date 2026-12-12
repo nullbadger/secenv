@@ -125,6 +125,33 @@ impl Cli {
             .expect("failed to run secenv")
     }
 
+    fn password(directory: &Path, action: &str, input: &str) -> Output {
+        use std::io::Write;
+        let mut child = Self::command(directory)
+            .args([
+                "auth",
+                "password",
+                action,
+                "--config",
+                "secenv.conf",
+                "--profile",
+                "local",
+                "--password-stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.stdout.is_empty());
+        for line in input.lines().filter(|line| !line.is_empty()) {
+            assert!(!Self::stderr(&output).contains(line));
+        }
+        output
+    }
+
     /// Poll until `done` holds. False when it still does not after ten seconds.
     fn eventually(mut done: impl FnMut() -> bool) -> bool {
         let started = Instant::now();
@@ -433,6 +460,438 @@ fn sealed_file_is_restored_after_success_and_failure() {
     );
     Cli::assert_refused(&plain, "is not configured as a sealed value");
     assert!(Cli::leftovers(directory.path()).is_empty());
+}
+
+#[test]
+fn password_protected_ssh_requires_both_secrets_even_after_config_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let (public, private) = Keyring::generate_ed25519();
+    let verifier = PasswordVerifier::generate("profile-secret").unwrap();
+    let configure = |key: &str, password: Option<&PasswordVerifier>, marker: &str| {
+        let mut profile = serde_json::json!({"env":{"vars":{"TOKEN":{"sealed":{
+            "secret":{"ssh":{"literal":{"literal":key}}}, "value":marker
+        }}}}});
+        if let Some(password) = password {
+            profile["auth"] = serde_json::json!({"password": password.as_str()});
+        }
+        Cli::write_config(
+            dir,
+            &serde_json::json!({"version":"0.0.0", "profiles":{"local":profile}}).to_string(),
+        );
+    };
+    let authenticate = ["--password", "profile-secret"];
+    configure(&public, Some(&verifier), "");
+    let seal = |args: &[&str]| {
+        let mut command = vec!["--env-var", "TOKEN", "sensitive-token"];
+        command.extend_from_slice(args);
+        Cli::seal(dir, &command)
+    };
+    for (args, message) in [(&[][..], "Pass --password"), (&["--password", "wrong"][..], "rejected")] {
+        let refused = seal(args);
+        Cli::assert_refused(&refused, message);
+        assert!(refused.stdout.is_empty());
+    }
+    let sealed = seal(&authenticate);
+    Cli::assert_success(&sealed);
+    let marker = String::from_utf8(sealed.stdout).unwrap();
+    let marker = marker.trim();
+    assert!(marker.starts_with("ENC[PASSWORD.V1,"));
+    let refuse = |args: &[&str], message: &str| {
+        let output = Cli::unlock(dir, args);
+        Cli::assert_refused(&output, message);
+        assert!(output.stdout.is_empty());
+        for sensitive in ["profile-secret", "sensitive-token", marker, verifier.as_str(), &private] {
+            assert!(!Cli::stderr(&output).contains(sensitive));
+        }
+    };
+    configure(&public, Some(&verifier), marker);
+    refuse(&authenticate, "private key");
+    configure(&private, Some(&verifier), marker);
+    refuse(&[], "Pass --password");
+    refuse(&["--password", "wrong"], "rejected");
+    configure(&private, None, marker);
+    refuse(&[], "requires auth.password");
+    let replacement = PasswordVerifier::generate("replacement").unwrap();
+    configure(&private, Some(&replacement), marker);
+    refuse(&["--password", "replacement"], "authenticate sealed value");
+
+    // The verifier salt is independent of the encryption key.
+    let fresh = PasswordVerifier::generate("profile-secret").unwrap();
+    configure(&private, Some(&fresh), marker);
+    let unlocked = Cli::unlock(dir, &authenticate);
+    Cli::assert_success(&unlocked);
+    assert_eq!(unlocked.stdout, b"export 'TOKEN'='sensitive-token'\n");
+}
+
+#[test]
+fn legacy_variable_requires_explicit_migration_with_the_original_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let configure = |marker: &str, key: &str, auth: &str| {
+        Cli::write_config(
+            dir,
+            &format!(
+                r#"
+            version = "0.0.0"
+            profiles.local {{
+              {auth}
+              env.vars.TOKEN.sealed {{
+                secret.argon2id.xchacha20.poly1305.literal.literal = "{key}"
+                value = "{marker}"
+              }}
+            }}
+        "#
+            ),
+        )
+    };
+    configure("", "original", "");
+    let sealed = Cli::seal(dir, &["--env-var", "TOKEN", "sensitive"]);
+    Cli::assert_success(&sealed);
+    let marker = String::from_utf8(sealed.stdout).unwrap();
+    let marker = marker.trim();
+    configure(marker, "original", "");
+    Cli::assert_success(&Cli::unlock(dir, &[]));
+    Cli::assert_refused(
+        &Cli::seal(dir, &["--wrap", "--env-var", "TOKEN"]),
+        "requires auth.password",
+    );
+    let verifier = PasswordVerifier::generate("outer").unwrap();
+    let auth = format!("auth.password = \"{}\"", verifier.as_str());
+    let wrap = || Cli::seal(dir, &["--wrap", "--password", "outer", "--env-var", "TOKEN"]);
+    configure(marker, "wrong", &auth);
+    let refused = wrap();
+    Cli::assert_refused(&refused, "verify original");
+    assert!(refused.stdout.is_empty());
+    let config = configure(marker, "original", &auth);
+    let original = fs::read(&config).unwrap();
+    let unlock = || Cli::unlock(dir, &["--password", "outer"]);
+    let refused = unlock();
+    Cli::assert_refused(&refused, "seal --wrap");
+    assert!(refused.stdout.is_empty());
+    let wrapped = wrap();
+    Cli::assert_success(&wrapped);
+    assert_eq!(fs::read(config).unwrap(), original);
+    let protected = String::from_utf8(wrapped.stdout).unwrap();
+    assert!(protected.starts_with("ENC[PASSWORD.V1,"));
+    configure(protected.trim(), "original", &auth);
+    Cli::assert_refused(&wrap(), "already has profile password protection");
+    let result = unlock();
+    Cli::assert_success(&result);
+    assert_eq!(result.stdout, b"export 'TOKEN'='sensitive'\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn password_protected_documents_migrate_fail_closed_and_restore_the_exact_ciphertext() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let in_place = dir.join("app.json");
+    let template = dir.join("template.json");
+    let output = dir.join("output.json");
+    fs::write(&in_place, r#"{"value":"app-secret"}"#).unwrap();
+    fs::write(&template, "{}").unwrap();
+    let configure = |auth: &str| {
+        Cli::write_config(
+            dir,
+            &format!(
+                r#"
+            version = "0.0.0"
+            profiles.local {{
+              {auth}
+              sealed.files {{
+                "app.json" {{ secret.argon2id.xchacha20.poly1305.literal.literal = "first" }}
+              }}
+              sealed.templates {{
+                "output.json" {{
+                  source = "template.json"
+                  secret.argon2id.xchacha20.poly1305.literal.literal = "second"
+                }}
+              }}
+            }}
+        "#
+            ),
+        );
+    };
+    configure("");
+    let legacy = Cli::seal(dir, &["--for", "output.json", "template-secret"]);
+    Cli::assert_success(&legacy);
+    let legacy = String::from_utf8(legacy.stdout).unwrap();
+    let verifier = PasswordVerifier::generate("profile").unwrap();
+    configure(&format!("auth.password = \"{}\"", verifier.as_str()));
+    let in_place_sealed = Cli::seal(dir, &["--for", "app.json", "--path", "/value", "--password", "profile"]);
+    Cli::assert_success(&in_place_sealed);
+    let original = fs::read_to_string(&in_place).unwrap();
+    assert!(original.contains("ENC[PASSWORD.V1,"));
+    assert!(!original.contains("app-secret"));
+    let fresh = Cli::seal(dir, &["--for", "output.json", "other-secret", "--password", "profile"]);
+    Cli::assert_success(&fresh);
+    let fresh = String::from_utf8(fresh.stdout).unwrap();
+    assert!(fresh.starts_with("ENC[PASSWORD.V1,"));
+    let mixed = serde_json::json!({"items":[fresh.trim(), legacy.trim()]}).to_string();
+    fs::write(&template, &mixed).unwrap();
+    let no_output = || {
+        assert_eq!(fs::read_to_string(&in_place).unwrap(), original);
+        assert!(!output.exists());
+        assert!(!dir.join("ran").exists());
+        assert_eq!(Cli::journals(dir), 0);
+        assert!(Cli::leftovers(dir).is_empty());
+    };
+    let fail = || Cli::unlock(dir, &["--password", "profile", "--", "sh", "-c", "touch ran"]);
+    let refused = fail();
+    Cli::assert_refused(&refused, "seal --wrap");
+    assert!(refused.stdout.is_empty());
+    no_output();
+    let wrap = |password: &str| {
+        Cli::seal(
+            dir,
+            &[
+                "--wrap",
+                "--for",
+                "output.json",
+                "--path",
+                "/items/1",
+                "--password",
+                password,
+            ],
+        )
+    };
+    Cli::assert_refused(&wrap("wrong"), "rejected");
+    assert_eq!(fs::read_to_string(&template).unwrap(), mixed);
+    let migrated = wrap("profile");
+    Cli::assert_success(&migrated);
+    let stored = fs::read_to_string(&template).unwrap();
+    assert_eq!(stored.matches("ENC[PASSWORD.V1,").count(), 2);
+    assert!(!stored.contains("template-secret"));
+    assert!(!stored.contains(legacy.trim()));
+    let run = Cli::unlock(
+        dir,
+        &[
+            "--password",
+            "profile",
+            "--",
+            "sh",
+            "-c",
+            "grep -q app-secret app.json && grep -q template-secret output.json && grep -q other-secret output.json",
+        ],
+    );
+    Cli::assert_success(&run);
+    no_output();
+    assert_eq!(fs::read_to_string(&template).unwrap(), stored);
+    // Corrupt the last envelope's tag. No earlier output or child may survive.
+    let end = stored.rfind("]\"").unwrap();
+    let mut modified = stored.into_bytes();
+    let tag = &mut modified[end - 5];
+    *tag = if *tag == b'A' { b'B' } else { b'A' };
+    fs::write(&template, &modified).unwrap();
+    Cli::assert_refused(&fail(), "authenticate sealed value");
+    assert_eq!(fs::read(&template).unwrap(), modified);
+    no_output();
+}
+
+#[test]
+fn password_set_rotate_and_unset_preserve_entry_encryption_and_other_profiles() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let (public, private) = Keyring::generate_ed25519();
+    fs::write(dir.join("key"), &public).unwrap();
+    let config = Cli::write_config(
+        dir,
+        r#"
+        version = "0.0.0"
+        profiles.local.env.vars.TOKEN.sealed { secret.ssh.file = "key", value = "" }
+    "#,
+    );
+    let sealed = Cli::seal(dir, &["--env-var", "TOKEN", "application-secret"]);
+    Cli::assert_success(&sealed);
+    let marker = String::from_utf8(sealed.stdout).unwrap();
+    let marker = marker.trim();
+    let variable = serde_json::json!({"sealed":{"secret":{"ssh":{"file":"key"}}, "value":marker}});
+    let other = serde_json::json!({"env":{"vars":{"TOKEN":variable}}});
+    let original = serde_json::json!({"version":"0.0.0", "profiles":{
+        "local":{"env":{"vars":{"TOKEN":variable, "EMPTY":{"sealed":{"secret":{"ssh":{"file":"key"}},"value":""}}}}},
+        "other":other
+    }});
+    fs::write(&config, original.to_string()).unwrap();
+    fs::remove_file(dir.join("key")).unwrap();
+    let read = || serde_json::from_slice::<serde_json::Value>(&fs::read(&config).unwrap()).unwrap();
+    let token = "/profiles/local/env/vars/TOKEN/sealed/value";
+    let verifier = "/profiles/local/auth/password";
+    Cli::assert_success(&Cli::password(dir, "set", "first-profile-pass\n"));
+    let first = read();
+    assert_eq!(first["profiles"]["other"], other);
+    assert!(first
+        .pointer(token)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .starts_with("ENC[PASSWORD.V1,"));
+    assert_eq!(
+        first["profiles"]["local"]["env"]["vars"]["EMPTY"]["sealed"]["value"],
+        ""
+    );
+    assert!(first
+        .pointer(verifier)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .starts_with("$argon2id$"));
+    assert!(!first.to_string().contains("first-profile-pass"));
+    for (action, input) in [
+        ("set", "wrong-profile-pass\nnew-profile-pass"),
+        ("unset", "wrong-profile-pass"),
+        ("set", "first-profile-pass\n"),
+    ] {
+        assert!(!Cli::password(dir, action, input).status.success());
+        assert_eq!(read(), first);
+    }
+    Cli::assert_success(&Cli::password(dir, "set", "first-profile-pass\nsecond-profile-pass\n"));
+    let mut second = read();
+    assert_ne!(second.pointer(verifier), first.pointer(verifier));
+    assert_ne!(second.pointer(token), first.pointer(token));
+    second["profiles"]["local"]["env"]["vars"]
+        .as_object_mut()
+        .unwrap()
+        .remove("EMPTY");
+    fs::write(&config, second.to_string()).unwrap();
+    fs::write(dir.join("key"), private).unwrap();
+    Cli::assert_refused(&Cli::unlock(dir, &["--password", "first-profile-pass"]), "rejected");
+    let output = Cli::unlock(dir, &["--password", "second-profile-pass"]);
+    Cli::assert_success(&output);
+    assert_eq!(output.stdout, b"export 'TOKEN'='application-secret'\n");
+    Cli::assert_success(&Cli::password(dir, "unset", "second-profile-pass"));
+    let final_config = read();
+    assert!(final_config.pointer(verifier).is_none());
+    assert_eq!(final_config.pointer(token), original.pointer(token));
+    assert_eq!(final_config["profiles"]["other"], other);
+    Cli::assert_success(&Cli::unlock(dir, &[]));
+    assert_eq!(Cli::journals(dir), 0);
+}
+
+#[test]
+fn password_change_rewrites_hocon_files_and_template_sources_as_one_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let config = Cli::write_config(
+        dir,
+        r#"
+        version = "0.0.0"
+        helper = "retain-me"
+        profiles.local {
+          # keep this comment and the substitution
+          auth.system = false
+          env.vars.APP.plain.literal = ${helper}
+          env.vars.TOKEN.sealed { secret.argon2id.xchacha20.poly1305.literal.literal = "entry-key", value = "" }
+          sealed.files { "app.conf" { secret.argon2id.xchacha20.poly1305.literal.literal = "entry-key" } }
+          sealed.templates { "out.json" { source = "template.json", secret.argon2id.xchacha20.poly1305.literal.literal = "entry-key" } }
+        }
+    "#,
+    );
+    let sealed = Cli::seal(dir, &["--env-var", "TOKEN", "synthetic-value"]);
+    Cli::assert_success(&sealed);
+    let marker = String::from_utf8(sealed.stdout).unwrap();
+    let marker = marker.trim();
+    let original = fs::read_to_string(&config)
+        .unwrap()
+        .replace("value = \"\"", &format!("value = \"{marker}\""));
+    fs::write(&config, &original).unwrap();
+    let file = dir.join("app.conf");
+    let template = dir.join("template.json");
+    let app = format!("# comment\npassword = \"{marker}\"\n");
+    let source = format!(r#"{{"a":["{marker}",{{"k":"{marker}"}}]}}"#);
+    fs::write(&file, &app).unwrap();
+    fs::write(&template, r#"{"a":"ENC[SSH,YWJj]"}"#).unwrap();
+    let failed = Cli::password(dir, "set", "new-profile-pass");
+    Cli::assert_refused(&failed, "configured for ARGON2ID");
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(fs::read_to_string(&file).unwrap(), app);
+    fs::write(&template, &source).unwrap();
+    Cli::assert_success(&Cli::password(dir, "set", "new-profile-pass"));
+    let protected = fs::read_to_string(&config).unwrap();
+    assert!(protected.contains("# keep this comment"));
+    assert!(protected.contains("${helper}"));
+    assert!(protected.contains("ENC[PASSWORD.V1,"));
+    assert!(fs::read_to_string(&file).unwrap().contains("ENC[PASSWORD.V1,"));
+    assert_eq!(
+        fs::read_to_string(&template)
+            .unwrap()
+            .matches("ENC[PASSWORD.V1,")
+            .count(),
+        2
+    );
+    assert!(!dir.join("out.json").exists());
+    Cli::assert_success(&Cli::password(dir, "set", "new-profile-pass\nnext-profile-pass"));
+    let run = Cli::unlock(dir, &["--password", "next-profile-pass", "--", "sh", "-c",
+        "test \"$APP\" = retain-me && test \"$TOKEN\" = synthetic-value && grep -q synthetic-value app.conf && grep -q synthetic-value out.json"]);
+    Cli::assert_success(&run);
+    Cli::assert_success(&Cli::password(dir, "unset", "next-profile-pass"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), app);
+    assert_eq!(fs::read_to_string(&template).unwrap(), source);
+    let restored = fs::read_to_string(&config).unwrap();
+    assert!(restored.contains(marker));
+    assert!(restored.contains("auth.system = false"));
+    assert!(!restored.contains("$argon2id$"));
+    assert!(!dir.join("out.json").exists());
+    assert!(Cli::leftovers(dir).is_empty());
+    assert_eq!(Cli::journals(dir), 0);
+}
+
+#[test]
+fn password_change_refuses_aliased_fields_and_a_tampered_outer_layer() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let config = Cli::write_config(
+        dir,
+        r#"
+        version = "0.0.0"
+        profiles.local.env.vars.TOKEN.sealed { secret.ssh.env = "KEY", value = "ENC[SSH,YWJj]" }
+        profiles.other.env.vars.TOKEN.sealed = ${profiles.local.env.vars.TOKEN.sealed}
+    "#,
+    );
+    let original = fs::read_to_string(&config).unwrap();
+    Cli::assert_refused(
+        &Cli::password(dir, "set", "profile-credential"),
+        "other settings or profiles",
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    fs::write(&config, original.split("profiles.other").next().unwrap()).unwrap();
+    Cli::assert_success(&Cli::password(dir, "set", "profile-credential"));
+    let mut damaged = fs::read(&config).unwrap();
+    let index = damaged.iter().position(|&c| c == b']').unwrap() - 5;
+    damaged[index] = if damaged[index] == b'A' { b'B' } else { b'A' };
+    fs::write(&config, &damaged).unwrap();
+    Cli::assert_refused(
+        &Cli::password(dir, "unset", "profile-credential"),
+        "authenticate sealed value",
+    );
+    assert_eq!(fs::read(&config).unwrap(), damaged);
+    assert_eq!(Cli::journals(dir), 0);
+}
+
+#[test]
+fn password_change_refuses_shared_sources_and_invalid_password_input() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let config = Cli::write_config(
+        dir,
+        r#"
+        version="0.0.0"
+        profiles.local.sealed.files { "source" { secret.ssh.env="KEY" } }
+        profiles.other.sealed.templates { "result" { source="./source", secret.ssh.env="OTHER" } }
+    "#,
+    );
+    let original = fs::read(&config).unwrap();
+    fs::write(dir.join("source"), "{}").unwrap();
+    for input in ["", "\n", "pass-one\npass-two\n"] {
+        assert!(!Cli::password(dir, "set", input).status.success());
+    }
+    Cli::assert_refused(
+        &Cli::password(dir, "set", "new-profile-pass"),
+        "shared by another profile",
+    );
+    Cli::assert_refused(&Cli::password(dir, "unset", ""), "no password to unset");
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert_eq!(Cli::journals(dir), 0);
 }
 
 #[test]

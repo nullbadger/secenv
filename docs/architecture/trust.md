@@ -49,7 +49,7 @@ Cross-user access rule: none. One user's secenv never needs another user's files
 | SSH private keys, passphrases, PIN, profile password | Restricted | Where the operator keeps them | Life of the secenv process in memory | As stored by the source. TLS by the CLI for cloud sources | none | Cloud store, CLI |
 | Journal: paths and the previous content of replaced files | Confidential | State directory | Until cleanup is complete | None (mode 0600 in a 0700 directory) | none | none |
 | Config: names of secrets, cloud resource names, key paths, a password verifier | Confidential | Repository | Repository history | None | repository readers | Git hosting |
-| Sealed markers and age files | Internal. Public if the key is strong | Repository | Repository history, for good | age or Argon2id with XChaCha20-Poly1305 | repository readers | Git hosting |
+| Sealed markers and age files | Internal. Encrypted history permits offline guessing | Repository | Repository history, for good | age or Argon2id with XChaCha20-Poly1305. Markers can additionally carry a [password envelope](../decisions/0009-password.md) | repository readers | Git hosting |
 | Error text and warnings | Internal. Can carry provider error text | Terminal, CI log | As the log keeps it | None | log readers | CI provider |
 
 Paths can identify local users. Payloads can include personal data. The operator must classify payloads and determine any applicable retention, export and deletion duties.
@@ -65,11 +65,11 @@ Entry points:
 | <a id="e-03"></a>E-03 | `secenv.conf` | HOCON or JSON from the repository |
 | <a id="e-04"></a>E-04 | Sealed documents and templates | HOCON or JSON from the project directory |
 | <a id="e-05"></a>E-05 | Files that the config names | Key files, env files, content files. Absolute paths are allowed for sources |
-| <a id="e-06"></a>E-06 | stdin and `/dev/tty` | Plaintext to seal. Passphrase, PIN, and password at prompts |
+| <a id="e-06"></a>E-06 | stdin and `/dev/tty` | Plaintext to seal. Passphrase, PIN and password at prompts. Explicit `--password-stdin` for password changes |
 | <a id="e-07"></a>E-07 | Output of a provider CLI | Secret payloads on stdout, error text on stderr |
 | <a id="e-08"></a>E-08 | A PKCS#11 module and its token | Native code that is loaded into the process |
 | <a id="e-09"></a>E-09 | OS authentication | LocalAuthentication on macOS. `libpam`, loaded at run time, on Linux |
-| <a id="e-10"></a>E-10 | The state directory | Journals of earlier runs. Read at the start of every `unlock` and of `seal --for` |
+| <a id="e-10"></a>E-10 | The state directory | Journals of earlier runs. Read at project open by `unlock`, `seal --for` and password updates |
 | <a id="e-11"></a>E-11 | The guard's pipe and the hidden `cleanup-guard` subcommand | Which command to stop, and which journal to undo |
 | <a id="e-12"></a>E-12 | Signals and the terminal | HUP, INT, QUIT, TERM, job control |
 | <a id="e-13"></a>E-13 | The project directory | Existing outputs, and files named `.secenv-partial-*` |
@@ -80,12 +80,12 @@ Exit points:
 |----|------|---------|
 | <a id="x-01"></a>X-01 | Environment and argv of the command | Decrypted values |
 | <a id="x-02"></a>X-02 | Rendered files in the project directory | Decrypted documents and generated files, mode 0600 |
-| <a id="x-03"></a>X-03 | stdout | `export` lines, markers, a password verifier |
+| <a id="x-03"></a>X-03 | stdout | `export` lines, markers |
 | <a id="x-04"></a>X-04 | stderr | Errors and warnings: paths, keys of documents, up to 1,024 bytes of a provider's error text |
 | <a id="x-05"></a>X-05 | Journal files | Paths and previous contents |
 | <a id="x-06"></a>X-06 | Provider CLI calls | Project, secret name, version, region as arguments. The environment that the policy allows |
 | <a id="x-07"></a>X-07 | Exit status | The command's status, 124, or 128 plus a signal number |
-| <a id="x-08"></a>X-08 | A rewritten sealed document | After `seal --path` |
+| <a id="x-08"></a>X-08 | Rewritten sources | Sealed document after `seal --path`; verifier and sealed markers in config and documents after password updates |
 | <a id="x-09"></a>X-09 | Files from `init`, `man`, `autocomplete` | An example config, reference pages |
 
 ## 1.7 Trust boundaries

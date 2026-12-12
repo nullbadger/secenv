@@ -1,9 +1,8 @@
-//! Seals a value with a passphrase. Argon2id derives the key, and
-//! XChaCha20-Poly1305 encrypts and authenticates.
+//! Argon2id and XChaCha20-Poly1305 for a value or an outer password envelope.
 
 use {
     anyhow::Result,
-    argon2::{Algorithm, Argon2, Block, Params, Version},
+    argon2::{Algorithm, Argon2, AssociatedData, Block, ParamsBuilder, Version},
     chacha20poly1305::{
         aead::{Aead, KeyInit, Payload},
         Key, XChaCha20Poly1305, XNonce,
@@ -20,7 +19,51 @@ const TAG_LEN: usize = 16;
 const MEMORY_KIB: u32 = 19 * 1024;
 const ITERATIONS: u32 = 2;
 const PARALLELISM: u32 = 1;
-const AAD: &[u8] = b"secenv:argon2id-xchacha20-poly1305:v1";
+
+/// The original value format has no Argon2 associated data. A profile key is
+/// in a separate domain even for identical passwords and salts. Its AEAD tag
+/// authenticates the complete algorithm label, including the envelope version.
+#[derive(Clone, Copy)]
+enum Purpose {
+    Value,
+    Profile(&'static str),
+}
+
+impl Purpose {
+    fn aad(self) -> &'static [u8] {
+        match self {
+            | Self::Value => b"secenv:argon2id-xchacha20-poly1305:v1",
+            | Self::Profile(label) => label.as_bytes(),
+        }
+    }
+}
+
+/// A structurally valid outer payload. Only `open` authenticates its contents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Envelope(Vec<u8>);
+
+impl TryFrom<Vec<u8>> for Envelope {
+    type Error = anyhow::Error;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self> {
+        Passphrase::validate(&bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Envelope {
+    pub(crate) fn wrap(password: &Passphrase, label: &'static str, ciphertext: &[u8]) -> Result<Self> {
+        password.encrypt(ciphertext, Purpose::Profile(label)).map(Self)
+    }
+
+    pub(crate) fn open(&self, password: &Passphrase, label: &'static str) -> Result<Zeroizing<Vec<u8>>> {
+        password.decrypt(&self.0, Purpose::Profile(label)).map(Zeroizing::new)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 /// A passphrase that seals and opens values. It is never empty.
 pub(crate) struct Passphrase(Zeroizing<String>);
@@ -37,9 +80,13 @@ impl TryFrom<Zeroizing<String>> for Passphrase {
 }
 
 impl Passphrase {
+    pub(crate) fn seal(&self, plaintext: &str) -> Result<Vec<u8>> {
+        self.encrypt(plaintext.as_bytes(), Purpose::Value)
+    }
+
     /// The payload is a version byte, a random salt, a random nonce, and the
     /// ciphertext with its tag.
-    pub(crate) fn seal(&self, plaintext: &str) -> Result<Vec<u8>> {
+    fn encrypt(&self, plaintext: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
         let mut salt = [0_u8; SALT_LEN];
         let mut nonce = [0_u8; NONCE_LEN];
         OsRng
@@ -49,14 +96,14 @@ impl Passphrase {
             .try_fill_bytes(&mut nonce)
             .map_err(|error| anyhow::anyhow!("Failed to generate encryption nonce: {}", error))?;
 
-        let key = self.derive_key(&salt)?;
+        let key = self.derive_key(&salt, purpose)?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
         let ciphertext = cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
                 Payload {
-                    msg: plaintext.as_bytes(),
-                    aad: AAD,
+                    msg: plaintext,
+                    aad: purpose.aad(),
                 },
             )
             .map_err(|_| anyhow::anyhow!("Failed to encrypt value with Argon2id/XChaCha20-Poly1305"))?;
@@ -69,7 +116,7 @@ impl Passphrase {
         Ok(payload)
     }
 
-    pub(crate) fn open(&self, payload: &[u8]) -> Result<Zeroizing<String>> {
+    fn validate(payload: &[u8]) -> Result<()> {
         let minimum_len = 1 + SALT_LEN + NONCE_LEN + TAG_LEN;
         if payload.len() < minimum_len {
             anyhow::bail!("Argon2id/XChaCha20-Poly1305 payload is truncated");
@@ -77,22 +124,29 @@ impl Passphrase {
         if payload[0] != FORMAT_VERSION {
             anyhow::bail!("Unsupported Argon2id/XChaCha20-Poly1305 payload version");
         }
+        Ok(())
+    }
 
+    fn decrypt(&self, payload: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
+        Self::validate(payload)?;
         let (salt, rest) = payload[1..].split_at(SALT_LEN);
         let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
 
-        let key = self.derive_key(salt)?;
+        let key = self.derive_key(salt, purpose)?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
-        let plaintext = cipher
+        cipher
             .decrypt(
                 XNonce::from_slice(nonce),
                 Payload {
                     msg: ciphertext,
-                    aad: AAD,
+                    aad: purpose.aad(),
                 },
             )
-            .map_err(|_| anyhow::anyhow!("Failed to decrypt Argon2id/XChaCha20-Poly1305 value"))?;
+            .map_err(|_| anyhow::anyhow!("Failed to decrypt Argon2id/XChaCha20-Poly1305 value"))
+    }
 
+    pub(crate) fn open(&self, payload: &[u8]) -> Result<Zeroizing<String>> {
+        let plaintext = self.decrypt(payload, Purpose::Value)?;
         match String::from_utf8(plaintext) {
             | Ok(plaintext) => Ok(Zeroizing::new(plaintext)),
             | Err(error) => {
@@ -103,8 +157,20 @@ impl Passphrase {
         }
     }
 
-    fn derive_key(&self, salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-        let params = Params::new(MEMORY_KIB, ITERATIONS, PARALLELISM, Some(KEY_LEN))
+    fn derive_key(&self, salt: &[u8], purpose: Purpose) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        let mut params = ParamsBuilder::new();
+        if let Purpose::Profile(_) = purpose {
+            params.data(
+                AssociatedData::new(b"secenv:profile:v1")
+                    .map_err(|error| anyhow::anyhow!("Invalid Argon2id domain: {error}"))?,
+            );
+        }
+        let params = params
+            .m_cost(MEMORY_KIB)
+            .t_cost(ITERATIONS)
+            .p_cost(PARALLELISM)
+            .output_len(KEY_LEN)
+            .build()
             .map_err(|error| anyhow::anyhow!("Invalid Argon2id parameters: {}", error))?;
         let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);

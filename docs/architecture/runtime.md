@@ -13,9 +13,9 @@ Primary journeys:
 | <a id="j1"></a>J1 | `unlock -- <command>`: load the config, pass the profile gate, fetch and decrypt, render files, run the command, undo the files |
 | <a id="j2"></a>J2 | `unlock` without a command: print `export` lines for `eval`. Profiles that render files are refused |
 | <a id="j3"></a>J3 | `seal`: make a marker for a variable or a document, or replace a string in a document by its marker |
-| <a id="j4"></a>J4 | Profile gate: OS authentication of the current user, a profile password, or both |
+| <a id="j4"></a>J4 | Profile authentication: optional OS check, profile password or both. The verified password also encrypts sealed markers |
 | <a id="j5"></a>J5 | Recovery: the guard process undoes the journal when secenv is killed. A later eligible project open tries again when the guard is gone too |
-| <a id="j6"></a>J6 | `init`, `man`, `autocomplete`, `auth password`: local helpers |
+| <a id="j6"></a>J6 | `init`, `man`, `autocomplete`: local helpers. `auth password set` and `unset`: authenticated, persistent updates to a profile and its sealed sources |
 
 Machine-to-machine journeys: a provider CLI is called for a value, an env file, an SSH key, or a passphrase. A CI job runs [J1](#j1) without a terminal (`UNVERIFIED` whether anyone does). An AI coding agent runs commands in the checkout with the operator's rights.
 
@@ -42,7 +42,7 @@ Out of scope:
 
 ## Code map
 
-The entry point in `crates/secenv/src/main.rs` delegates to `cli::Command`. `unlock` starts a Tokio runtime after source capture and authentication. `seal` uses the same profile and key types but has no command to supervise. Only rendering starts a recovery guard.
+The entry point in `crates/secenv/src/main.rs` delegates to `cli::Command`. `unlock` starts a Tokio runtime after source capture and authentication. `seal` uses the same profile and key types but has no command to supervise. Rendering and [password updates](../decisions/0011-password-updates.md) start a recovery guard before writing.
 
 | Module | Role | Trust-relevant property |
 |--------|------|-------------------------|
@@ -50,8 +50,8 @@ The entry point in `crates/secenv/src/main.rs` delegates to `cli::Command`. `unl
 | `manifest` (`node`, `profile`, `content`, `secret`, `sealed`) | The config as types | Strict: unknown keys, two kinds of content, and misplaced keys are errors. Errors never repeat a value |
 | `environment` (`policy`, `sources`) | Variables for the command, the host policy, secret-source variables | Allowlist or inherit, never both. Sources of every profile are removed before any thread starts |
 | `provider` (`gcp`, `aws`) | Calls to the cloud CLIs | Option-like arguments and world-writable paths refused. Requests gcloud file logging off |
-| `sealed` (`document`), `ssh` (`pkcs11`), `password` | Markers, documents, age with SSH keys, Argon2id with XChaCha20-Poly1305 | A marker has the algorithm of its secret. Near-markers are errors |
-| `auth` (`system`) | Profile gates | Verifier cost has bounds. System prompt takes no injected credential |
+| `sealed` (`document`), `ssh` (`pkcs11`), `password` | Marker encryption, migration and decryption | The entry algorithm and password layer must match the profile on unlock. [ADR 0010](../decisions/0010-nested-markers.md) specifies the format |
+| `auth` (`system`) | Profile authentication and invocation credentials | Verifier cost has bounds. System prompt takes no injected credential. A successful check returns a session with the verified password when required |
 | `render` (`cleanup`, `storage`, `recovery::{journal, guard}`) | Plan, write, undo, recover | Journal entry before each write. Undo through the open descriptor. Locks on temporary files |
 | `child`, `process` | The command, signals, the terminal | Spawn by path. Terminal signal delivery is inferred ([T-013](../security/platform.md#t-013)) |
 

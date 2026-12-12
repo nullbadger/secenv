@@ -4,7 +4,7 @@
 use {
     super::{
         recovery::{
-            journal::{Entry, Stale},
+            journal::{Absolute, Entry, Mode, Original, Stale},
             Run, Setup,
         },
         storage::{Protection, Rendered, ReplaceMode, Storage},
@@ -133,6 +133,35 @@ impl Restorer {
             created_directories: Vec::new(),
             recovery: Run::new(setup),
         }
+    }
+
+    /// Publish a persistent ciphertext edit. Keep the same crash protection
+    /// as a render until the entire password change has succeeded.
+    pub(super) fn replace(
+        &mut self,
+        path: Absolute,
+        contents: Original,
+        replacement: &[u8],
+        permissions: Permissions,
+    ) -> Result<()> {
+        let mode = Mode::of(&permissions);
+        let permissions = mode.permissions(&path)?;
+        let undo = Entry::Restore { path, contents, mode };
+        self.recovery.record(&undo)?;
+        let written = Storage::write_atomic(
+            undo.path(),
+            replacement,
+            Protection::Original(permissions),
+            ReplaceMode::Overwrite,
+        );
+        self.actions.push(Action { undo, rendered: None });
+        written.map(drop)
+    }
+
+    pub(super) fn commit(&mut self) -> Result<()> {
+        self.recovery.finish()?;
+        self.actions.clear();
+        Ok(())
     }
 
     /// Write `secret` to the path of `undo`.

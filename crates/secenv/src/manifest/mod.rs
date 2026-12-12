@@ -1,9 +1,10 @@
 //! The config file. It is read into types that hold only what secenv can act
-//! on: a name is a valid name, a marker is a marker of its secret's algorithm,
-//! and an entry has one kind of content. What does not fit is refused when the
-//! file is loaded, before any gate, provider, or prompt.
+//! on: a name is a valid name, visible marker algorithms match their secrets,
+//! and an entry has one kind of content. An encrypted inner marker can be
+//! checked only after the profile password opens its envelope.
 
 mod content;
+mod edit;
 mod node;
 mod profile;
 pub(crate) mod sealed;
@@ -131,7 +132,7 @@ impl Manifest {
 
     /// Refuse a config another user can rewrite. Ciphertext and key paths in a
     /// writable file are not a trust boundary.
-    fn refuse_writable_by_others(source: &Path) -> Result<()> {
+    pub(crate) fn refuse_writable_by_others(source: &Path) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -167,6 +168,29 @@ impl Manifest {
             profile,
             directory: self.directory,
         })
+    }
+
+    pub(crate) fn profile(&self, name: &str) -> Result<&Profile> {
+        self.profiles
+            .get(name)
+            .with_context(|| format!("Profile '{name}' not found in config"))
+    }
+
+    pub(crate) fn other_sources<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Location> {
+        self.profiles
+            .iter()
+            .filter(move |(other, _)| other.as_str() != name)
+            .flat_map(|(_, profile)| {
+                profile
+                    .sealed
+                    .files
+                    .keys()
+                    .chain(profile.sealed.templates.values().map(|template| &template.source))
+            })
+    }
+
+    pub(crate) fn from_snapshot(text: &str, directory: &Path) -> Result<Self> {
+        Self::parse(text, directory.to_path_buf())
     }
 
     /// An example config for the release that writes it.

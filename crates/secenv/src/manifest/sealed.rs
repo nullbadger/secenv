@@ -4,9 +4,9 @@
 use {
     super::{secret::Sealing, Location},
     crate::{
+        auth::Session,
         environment::{Policy, SourceName, Sources},
         sealed::Marker,
-        ssh::Keyring,
     },
     anyhow::{Context, Result},
     serde::Deserialize,
@@ -56,8 +56,8 @@ pub(crate) struct Template {
     pub(crate) secret: Sealing,
 }
 
-/// A profile variable whose value is one marker. The marker is of the algorithm
-/// of its secret. It is absent until `secenv seal --env-var` has made it.
+/// A profile variable whose value is one marker. A password envelope hides
+/// the entry algorithm until unlock. An empty placeholder allows initial sealing.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "ValueForm")]
 pub(crate) struct Value {
@@ -90,14 +90,8 @@ impl TryFrom<ValueForm> for Value {
                     )?,
             ),
         };
-        if let Some(marker) = &marker {
-            if marker.algorithm() != form.secret.algorithm() {
-                anyhow::bail!(
-                    "Sealed marker uses {}, but its secret is configured for {}",
-                    marker.algorithm().name(),
-                    form.secret.algorithm().name()
-                );
-            }
+        if let Some(algorithm) = marker.as_ref().and_then(Marker::visible_algorithm) {
+            algorithm.require(form.secret.algorithm())?;
         }
         Ok(Self {
             secret: form.secret,
@@ -107,32 +101,54 @@ impl TryFrom<ValueForm> for Value {
 }
 
 impl Value {
+    pub(super) fn reprotect(&self, change: &crate::auth::change::Change) -> Result<Option<Marker>> {
+        self.marker
+            .as_ref()
+            .map(|marker| marker.reprotect(change, self.secret.algorithm()))
+            .transpose()
+    }
+
+    fn marker(&self) -> Result<&Marker> {
+        self.marker.as_ref().context(
+            "The value is not sealed yet. Run `secenv seal --env-var <NAME>` and paste the marker into `value`",
+        )
+    }
+
     pub(crate) fn open(
         &self,
-        keyring: &mut Keyring,
+        session: &mut Session,
         sources: &Sources,
         policy: &Policy,
         base: &Path,
     ) -> Result<Zeroizing<String>> {
-        let marker = self.marker.as_ref().context(
-            "The value is not sealed yet. Run `secenv seal --env-var <NAME>` and paste the marker into `value`",
-        )?;
+        let marker = self.marker()?;
         self.secret
             .resolve(sources, policy, base)?
-            .open(marker, keyring)
+            .open(marker, session)
             .context("Failed to decrypt sealed value")
+    }
+
+    pub(crate) fn wrap(
+        &self,
+        session: &mut Session,
+        sources: &Sources,
+        policy: &Policy,
+        base: &Path,
+    ) -> Result<Marker> {
+        let marker = self.marker()?;
+        self.secret.resolve(sources, policy, base)?.wrap(marker, session)
     }
 
     /// The marker for `plaintext`. The config is not rewritten.
     pub(crate) fn seal(
         &self,
         plaintext: &str,
-        keyring: &Keyring,
+        session: &Session,
         sources: &Sources,
         policy: &Policy,
         base: &Path,
     ) -> Result<Marker> {
-        self.secret.resolve(sources, policy, base)?.seal(plaintext, keyring)
+        self.secret.resolve(sources, policy, base)?.seal(plaintext, session)
     }
 
     pub(super) fn source_variable(&self) -> Option<&SourceName> {

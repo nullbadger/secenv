@@ -2489,6 +2489,7 @@ dependencies = [
  "rand 0.8.7",
  "regex",
  "rpassword",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

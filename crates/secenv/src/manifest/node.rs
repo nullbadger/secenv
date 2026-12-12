@@ -21,6 +21,10 @@ use {
 pub(super) struct Node(Hocon);
 
 impl Node {
+    pub(super) fn into_value(self) -> Hocon {
+        self.0
+    }
+
     /// Parse `text`. The process environment is not consulted, and a file cannot
     /// include another one.
     pub(super) fn parse(text: &str) -> Result<Self, hocon::Error> {

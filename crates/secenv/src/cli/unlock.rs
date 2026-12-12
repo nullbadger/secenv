@@ -3,13 +3,12 @@
 use {
     super::Command,
     crate::{
-        auth::Operation,
+        auth::{Operation, Session},
         child,
         environment::{Sources, Variables},
         manifest::Selected,
         process::{Host, Startup, StopSignal},
         render::{Project, Setup},
-        ssh::Keyring,
     },
     anyhow::{Context, Result},
     std::{io::Write, num::NonZeroU64, process::ExitCode, time::Duration},
@@ -143,19 +142,18 @@ impl Unlock {
         } = self;
         // The gate comes before everything else, and before the runtime: the system
         // prompt needs the main thread of the process.
-        selected
+        let session = selected
             .profile
             .auth
             .enforce(&selected.name, Operation::Unlock, password)?;
         startup
             .into_runtime()?
-            .block_on(Self::unlock(selected, action, sources))
+            .block_on(Self::unlock(selected, action, sources, session))
     }
 
-    async fn unlock(selected: Selected, action: Action, sources: Sources) -> Result<ExitCode> {
+    async fn unlock(selected: Selected, action: Action, sources: Sources, mut session: Session) -> Result<ExitCode> {
         let Selected { profile, directory, .. } = selected;
         let policy = &profile.env.policy;
-        let mut keyring = Keyring::default();
 
         // Only a profile that renders files needs the crash journal.
         let recovery = match Setup::from_environment() {
@@ -177,13 +175,13 @@ impl Unlock {
         variables.remove_sources(sources.names());
         for (name, variable) in &profile.env.vars {
             let value = variable
-                .resolve(&mut keyring, &sources, policy, &directory)
+                .resolve(&mut session, &sources, policy, &directory)
                 .with_context(|| format!("Failed to resolve environment variable '{name}'"))?;
             variables.insert(name.clone(), value)?;
         }
         // Remote and interactive sources are resolved before any plaintext file
         // exists. Signals keep their default behaviour until here.
-        let plan = plan.resolve(&mut keyring, &sources, policy, &directory)?;
+        let plan = plan.resolve(&mut session.keyring, &sources, policy, &directory)?;
 
         let (signal_tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -191,12 +189,13 @@ impl Unlock {
         ready_rx.await.context("Failed to initialize signal handling")??;
 
         let mut interrupted = None;
-        let rendered = project.render(plan, &mut keyring, || {
+        let rendered = project.render(plan, &mut session, || {
             if interrupted.is_none() {
                 interrupted = signals.try_recv().ok();
             }
             interrupted.is_some()
         });
+        drop(session);
 
         let execution: Result<Outcome> = async {
             if let Some(signal) = interrupted {
@@ -227,7 +226,6 @@ impl Unlock {
         .await;
 
         let restored = project.finish();
-        keyring.clear();
 
         listener.abort();
         let _ = listener.await;

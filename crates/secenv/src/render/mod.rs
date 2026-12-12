@@ -7,6 +7,7 @@
 //! process, or by the next run.
 
 mod cleanup;
+mod password;
 mod recovery;
 mod storage;
 
@@ -18,6 +19,7 @@ use {
         storage::{Protection, ReplaceMode, Storage},
     },
     crate::{
+        auth::Session,
         environment::{Policy, Sources},
         manifest::{self, Content, Location, Profile, Sealing},
         process::{Host, Target},
@@ -309,10 +311,10 @@ impl Project {
     pub(crate) fn render(
         &mut self,
         plan: Plan<sealed::Secret, Zeroizing<String>>,
-        keyring: &mut Keyring,
+        session: &mut Session,
         cancelled: impl FnMut() -> bool,
     ) -> Result<()> {
-        self.render_with(plan, |secret, document| document.unseal(secret, keyring), cancelled)
+        self.render_with(plan, |secret, document| document.unseal(secret, session), cancelled)
     }
 
     fn render_with<S, C: AsRef<[u8]>>(
@@ -414,22 +416,21 @@ impl Project {
         sealed: &manifest::sealed::Files,
         file: &Location,
         plaintext: &str,
-        keyring: &Keyring,
+        session: &Session,
         sources: &Sources,
         policy: &Policy,
     ) -> Result<Marker> {
         let (_, sealing) = self.sealed_document(sealed, file)?;
-        sealing.resolve(sources, policy, &self.base)?.seal(plaintext, keyring)
+        sealing.resolve(sources, policy, &self.base)?.seal(plaintext, session)
     }
 
-    /// Replace the string at `pointer` in the sealed document that the config
-    /// names `file` by its marker, and rewrite the document.
+    /// Seal or wrap one string and persist the edited document.
     pub(crate) fn seal_path(
         &self,
         sealed: &manifest::sealed::Files,
         file: &Location,
-        pointer: &sealed::Pointer,
-        keyring: &Keyring,
+        edit: &sealed::Edit,
+        session: &mut Session,
         sources: &Sources,
         policy: &Policy,
     ) -> Result<Marker> {
@@ -441,8 +442,11 @@ impl Project {
             .with_context(|| format!("Sealed source '{}' is not valid UTF-8", source.display()))?;
         let secret = sealing.resolve(sources, policy, &self.base)?;
         let mut document = Document::parse(text)?;
-        let marker = document.seal_at(pointer, |plaintext| secret.seal(plaintext, keyring))?;
+        let marker = document.edit(edit, &secret, session)?;
         let rendered = document.render()?;
+        if rendered.len() > Document::MAX_BYTES {
+            anyhow::bail!("Updated sealed document exceeds the {} byte limit", Document::MAX_BYTES);
+        }
         Storage::write_atomic(
             &source,
             rendered.as_bytes(),
@@ -909,7 +913,7 @@ mod tests {
                 &profile.sealed,
                 &file,
                 "plaintext",
-                &Keyring::default(),
+                &Session::default(),
                 &Sources::default(),
                 &Policy::default(),
             )
@@ -1060,21 +1064,23 @@ mod tests {
         );
         let profile = fixture.profile(&config)?;
         let (sources, policy) = (Sources::default(), Policy::default());
-        let mut keyring = Keyring::default();
+        let mut session = Session::default();
         let mut project = fixture.open()?;
 
-        let plan = project
-            .plan(&profile, true)?
-            .resolve(&mut keyring, &sources, &policy, fixture.directory.path())?;
-        let error = project.render(plan, &mut keyring, || true).unwrap_err();
+        let plan =
+            project
+                .plan(&profile, true)?
+                .resolve(&mut session.keyring, &sources, &policy, fixture.directory.path())?;
+        let error = project.render(plan, &mut session, || true).unwrap_err();
         assert!(error.to_string().contains("Interrupted"), "{error}");
         assert_eq!(fs::read_to_string(&source)?, original);
 
         fs::write(&source, [0xff, 0xfe, 0xfd])?;
-        let plan = project
-            .plan(&profile, true)?
-            .resolve(&mut keyring, &sources, &policy, fixture.directory.path())?;
-        let error = project.render(plan, &mut keyring, || false).unwrap_err();
+        let plan =
+            project
+                .plan(&profile, true)?
+                .resolve(&mut session.keyring, &sources, &policy, fixture.directory.path())?;
+        let error = project.render(plan, &mut session, || false).unwrap_err();
         assert!(format!("{error:#}").contains("not valid UTF-8"), "{error:#}");
         assert_eq!(fs::read(&source)?, [0xff, 0xfe, 0xfd]);
         assert_eq!(fixture.journals(), 0);
@@ -1099,33 +1105,36 @@ mod tests {
         let profile = fixture.profile(&config)?;
         let file = Location::try_from(source.display().to_string())?;
         let (sources, policy) = (Sources::default(), Policy::default());
-        let mut keyring = Keyring::default();
+        let mut session = Session::default();
 
         let mut project = fixture.open()?;
-        let pointer = "/database/password".parse()?;
-        let marker = project.seal_path(&profile.sealed, &file, &pointer, &keyring, &sources, &policy)?;
-        assert_eq!(marker.algorithm(), Algorithm::Argon2id);
+        let edit = sealed::Edit::Seal("/database/password".parse()?);
+        let marker = project.seal_path(&profile.sealed, &file, &edit, &mut session, &sources, &policy)?;
+        assert_eq!(marker.visible_algorithm(), Some(Algorithm::Argon2id));
         let sealed = fs::read_to_string(&source)?;
         assert!(sealed.contains(&marker.to_string()), "{sealed}");
         assert!(!sealed.contains("hunter2"), "{sealed}");
         assert_eq!(Fixture::mode(&source)?, 0o644);
         let again = project
-            .seal_path(&profile.sealed, &file, &pointer, &keyring, &sources, &policy)
+            .seal_path(&profile.sealed, &file, &edit, &mut session, &sources, &policy)
             .unwrap_err();
         assert!(again.to_string().contains("already contains a sealed value"), "{again}");
 
-        let other = project.seal_value(&profile.sealed, &file, "another", &keyring, &sources, &policy)?;
+        let other = project.seal_value(&profile.sealed, &file, "another", &session, &sources, &policy)?;
         assert_ne!(other, marker);
         let missing = Location::try_from("./unknown.json".to_string())?;
         let error = project
-            .seal_value(&profile.sealed, &missing, "another", &keyring, &sources, &policy)
+            .seal_value(&profile.sealed, &missing, "another", &session, &sources, &policy)
             .unwrap_err();
         assert!(error.to_string().contains("not configured"), "{error}");
 
-        let plan = project
-            .plan(&profile, false)?
-            .resolve(&mut keyring, &sources, &policy, fixture.directory.path())?;
-        project.render(plan, &mut keyring, || false)?;
+        let plan = project.plan(&profile, false)?.resolve(
+            &mut session.keyring,
+            &sources,
+            &policy,
+            fixture.directory.path(),
+        )?;
+        project.render(plan, &mut session, || false)?;
         let rendered: serde_json::Value = serde_json::from_str(&fs::read_to_string(&source)?)?;
         assert_eq!(rendered["database"]["password"], "hunter2");
         assert_eq!(rendered["port"], 5432);

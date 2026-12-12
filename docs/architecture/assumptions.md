@@ -15,8 +15,8 @@ Pack T is therefore answered with the isolation between OS users ([T-009](../sec
 
 ## 1.12 Identity and access model
 
-- There are no accounts. Access to a value is possession of its key.
-- A profile gate adds a local check before a key is used: OS authentication of the current user, an Argon2id password verifier, or both. It applies to the binary that is run. It is advisory against anyone who can change the config or use the key without secenv ([T-014](../security/identity.md#t-014)).
+- There are no secenv accounts. A key-only marker needs the entry key. A [password-wrapped marker](../decisions/0009-password.md) also needs the profile password. Password protection of one copy does not extend to older copies in history.
+- OS authentication is a local check. The profile password check also applies to sources outside the marker format, but those sources retain their original encryption. Config changes can bypass local checks and alter future seals ([T-014](../security/identity.md#t-014)).
 - Cloud access uses the operator's ambient identity. The CLI owns authentication. Credentials may still be in the inherited environment or the returned payload.
 - A PKCS#11 token checks its own PIN and counts wrong attempts.
 - Enforcement points: the gate runs before any source is resolved. The environment policy is applied where each child process is built. Path containment is applied when the plan is made and again when each file is written.
@@ -45,7 +45,7 @@ Shared responsibility: the cloud provider guarantees the store and its API. The 
 Properties that remove a class of defect, as the code stands on 2026-12-12:
 
 1. **Memory safety.** Safe Rust, except 35 `unsafe` blocks and 2 `unsafe` functions, each with a `SAFETY` comment: the PAM integration (22 blocks and both functions, Linux only), LocalAuthentication (7, macOS only), `kill`, `setrlimit`, `tcgetpgrp`, `geteuid`, `linkat`, and one `remove_var`.
-2. **The config is parsed into types that hold only what secenv can act on.** An entry has exactly one kind of content. A marker has the algorithm of its secret. `inherit = true` cannot accompany a nonempty `keep`. A variable name is a shell identifier. A cloud reference cannot be an option. A PKCS#11 module path is absolute. A sealed value cannot be the content of a temporary file. All of this is checked for every profile when the file is loaded, before a gate, a provider, or a prompt.
+2. **The config is parsed into types that hold only what secenv can act on.** An entry has exactly one kind of content. Each visible entry algorithm matches its secret. `inherit = true` cannot accompany a nonempty `keep`. A variable name is a shell identifier. A cloud reference cannot be an option. A PKCS#11 module path is absolute. A sealed value cannot be the content of a temporary file. Config loading checks these properties for every profile before a gate, provider or prompt. Only the [nested marker](../decisions/0010-nested-markers.md) hides the algorithm until the password opens the envelope.
 3. **An error at the config boundary names a path and an expectation, never a value.**
 4. **Source capture precedes Tokio.** `Startup` is single-use, cannot cross threads and is consumed to create the runtime. This enforces ordering within secenv. The safety of environment mutation still depends on no other code starting threads before capture.
 5. **Cleanup cannot be followed by a write.** Finishing a project consumes it.
@@ -80,7 +80,7 @@ Properties that the design does **not** have, and that the threats below depend 
 | 9 | Overwriting a file removes its content from the medium | REJECTED as a general assumption. Copy-on-write filesystems, flash translation and snapshots can preserve old data ([T-026](../security/storage.md#t-026)) |
 | 10 | The released binary is built from the reviewed source | UNVERIFIED. See [T-016](../security/platform.md#t-016) |
 | 11 | No AI agent can run commands in a session that holds keys | UNVERIFIED. Open question 4 |
-| 12 | A profile password has enough entropy to resist offline guessing against the verifier in the repository | UNVERIFIED. No password inventory or owner interview |
+| 12 | A profile password is independent of the entry key and resists offline guessing against either a verifier or an encrypted envelope | UNVERIFIED. No password inventory or owner interview |
 
 ## 1.16 Compliance / contractual drivers
 

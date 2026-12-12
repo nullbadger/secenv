@@ -4,12 +4,13 @@
 //! macOS that is biometrics or the account password, which this process never
 //! reads. On Linux it is the `sudo` PAM stack, and a password it asks for is
 //! read from the terminal. `password` is a separate Argon2id verifier. The
-//! password must be supplied for that invocation and is not stored.
+//! verified password protects sealed markers for that invocation.
 
+pub(crate) mod change;
 mod system;
 
 use {
-    crate::process::Host,
+    crate::{password::Passphrase, process::Host, ssh::Keyring},
     anyhow::{Context, Result},
     argon2::{
         password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier as _, SaltString},
@@ -25,6 +26,7 @@ use {
 pub(crate) enum Operation {
     Unlock,
     Seal,
+    ChangePassword,
 }
 
 impl Operation {
@@ -32,6 +34,7 @@ impl Operation {
         match self {
             | Self::Unlock => "unlock",
             | Self::Seal => "seal",
+            | Self::ChangePassword => "change the password for",
         }
     }
 }
@@ -45,9 +48,34 @@ pub(crate) struct Requirements {
     #[serde(default)]
     system: bool,
 
-    /// Argon2id verifier from `secenv auth password`.
+    /// Argon2id verifier written by `secenv auth password set`.
     #[serde(default)]
     password: Option<PasswordVerifier>,
+}
+
+/// The credentials for one invocation. Only successful authentication creates
+/// a session. Dropping it wipes the profile password and cached SSH credentials.
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct Session {
+    pub(crate) keyring: Keyring,
+    password: Option<Passphrase>,
+}
+
+impl Session {
+    pub(crate) fn password(&self) -> Option<&Passphrase> {
+        self.password.as_ref()
+    }
+
+    pub(crate) fn wrapping_keys(&mut self) -> Result<(&Passphrase, &mut Keyring)> {
+        let password = self.password.as_ref().context("--wrap requires auth.password")?;
+        Ok((password, &mut self.keyring))
+    }
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Session(<redacted>)")
+    }
 }
 
 impl Requirements {
@@ -62,15 +90,32 @@ impl Requirements {
         profile: &str,
         operation: Operation,
         supplied_password: Option<Zeroizing<String>>,
-    ) -> Result<()> {
+    ) -> Result<Session> {
         if supplied_password.is_some() && self.password.is_none() {
             anyhow::bail!("Profile '{profile}' does not require a password");
         }
+        self.authenticate_system(profile, operation)?;
+        let password = self.authenticate_password(profile, supplied_password)?;
+        Ok(Session {
+            keyring: Keyring::default(),
+            password,
+        })
+    }
+
+    fn authenticate_system(&self, profile: &str, operation: Operation) -> Result<()> {
         if self.system {
             system::Reason::new(operation.verb(), profile)
                 .authenticate()
                 .with_context(|| format!("Profile '{profile}' requires system authentication"))?;
         }
+        Ok(())
+    }
+
+    fn authenticate_password(
+        &self,
+        profile: &str,
+        supplied_password: Option<Zeroizing<String>>,
+    ) -> Result<Option<Passphrase>> {
         if let Some(verifier) = &self.password {
             let password = match supplied_password {
                 | Some(password) => password,
@@ -79,8 +124,10 @@ impl Requirements {
             verifier
                 .verify(password.as_str())
                 .with_context(|| format!("Profile '{profile}' rejected the supplied password"))?;
+            Ok(Some(Passphrase::try_from(password)?))
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 }
 
@@ -130,15 +177,16 @@ impl PasswordVerifier {
         Self::try_from(encoded)
     }
 
-    /// Prompt twice on the terminal and print nothing. The caller writes the
-    /// verifier.
-    pub(crate) fn prompt_new() -> Result<Self> {
-        let password = Self::prompt("Enter a new profile password: ")?;
-        let confirmation = Self::prompt("Confirm profile password: ")?;
+    fn prompt_new() -> Result<Zeroizing<String>> {
+        let password = Host::ask_secret("Enter a new profile password: ")
+            .context("Cannot prompt for a new password; use --password-stdin without a terminal")?;
+        Self::validate_plaintext(&password)?;
+        let confirmation =
+            Host::ask_secret("Confirm profile password: ").context("Failed to confirm the new password")?;
         if !Self::passwords_match(password.as_str(), confirmation.as_str()) {
             anyhow::bail!("Passwords do not match");
         }
-        Self::generate(password.as_str())
+        Ok(password)
     }
 
     pub(crate) fn verify(&self, password: &str) -> Result<()> {

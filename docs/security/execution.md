@@ -48,12 +48,12 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 
 **Assets:** [AS-03](../architecture/trust.md#as-03), [AS-01](../architecture/trust.md#as-01), and the systems that the command talks to
 
-**Preconditions:** Write access to the repository. For SSH mode, the public key, which is in the config or can be derived.
+**Preconditions:** Write access to the repository. To create a fresh SSH marker under unchanged policy, the contributor needs the recipient public key and any configured profile password. A replay needs neither.
 
 **Scenario**
 
 1. A contributor supplies a changed encrypted endpoint. Public-key encryption alone does not authenticate the sender.
-2. Neither the field nor the revision is authenticated. Previously valid ciphertext can also be moved or replayed under the same key.
+2. Neither the field nor the revision is authenticated. Previously valid ciphertext can also be moved or replayed under the same key and password policy. A writer can also revert the policy and ciphertext together.
 3. Decryption succeeds and the application uses an unintended endpoint.
 
 **Impact:** The command works with values that the attacker chose. Data and further credentials go to the attacker's endpoint. **Reach:** every deployment that unlocks the profile
@@ -84,9 +84,9 @@ Impact uses confidentiality, integrity and availability (C/I/A), plus privacy wh
 
 1. Replace the public key of an entry by the attacker's.
 2. An operator seals a new or rotated secret. `seal` prints the marker and nothing about the recipient.
-3. The marker is pushed. The attacker decrypts it.
+3. The marker is pushed. The attacker can open key-only ciphertext. For a wrapped marker, the attacker also needs the profile password. If the writer can change configuration, they can remove password protection before the next seal.
 
-**Impact:** Each newly sealed value is disclosed. The team's own unlock of that value fails, which shows the swap after the fact. **Reach:** values sealed after the swap
+**Impact:** The team loses access. Disclosure depends on whether the attacker has all the required credentials. **Reach:** values sealed after the swap
 
 **Likelihood:** The swap is visible in a diff and breaks the next unlock. It needs a seal to happen before anyone notices.
 

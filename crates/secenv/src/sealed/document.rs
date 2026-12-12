@@ -1,8 +1,8 @@
 //! A HOCON or JSON document whose strings can be sealed markers.
 
 use {
-    super::{Marker, Secret},
-    crate::ssh::Keyring,
+    super::{Algorithm, Marker, Secret},
+    crate::auth::{change::Change, Session},
     anyhow::{Context, Result},
     hocon::{Hocon, HoconLoader},
     serde_json::Value,
@@ -34,6 +34,13 @@ impl std::fmt::Display for Pointer {
     }
 }
 
+/// A persistent change to one document string. Wrapping takes an existing
+/// marker, whereas ordinary sealing refuses to encrypt a marker as plaintext.
+pub(crate) enum Edit {
+    Seal(Pointer),
+    Wrap(Pointer),
+}
+
 /// A parsed document. Before it is sealed and after it is unsealed, its strings
 /// are secrets, so they are wiped when it is dropped.
 pub(crate) struct Document(Value);
@@ -46,6 +53,63 @@ impl Drop for Document {
 
 impl Document {
     pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Change only quoted marker strings. Reparse and reverse the substitutions
+    /// in memory to prove that the rest of the document still means the same thing.
+    pub(crate) fn reprotect(text: &str, change: &Change, algorithm: Algorithm) -> Result<Zeroizing<String>> {
+        let mut original = Self::parse(text)?;
+        let literals = regex::Regex::new(r#"(?s)\x22{3}.*?\x22{3}|\x22(?:\\.|[^\x22\\])*\x22|//[^\n]*|#[^\n]*"#)?;
+        let mut rewritten = Zeroizing::new(String::with_capacity(text.len()));
+        let mut cursor = 0;
+        // The protected side uniquely identifies each wrapping. Repeated inner
+        // markers can have distinct outer salts, including when we remove them.
+        let mut by_envelope = std::collections::HashMap::new();
+        for token in literals.find_iter(text) {
+            let literal = token.as_str();
+            if !literal.starts_with('"') {
+                continue;
+            }
+            let value = if let Some(triple) = literal.strip_prefix("\"\"\"").and_then(|s| s.strip_suffix("\"\"\"")) {
+                Zeroizing::new(triple.to_owned())
+            } else {
+                Zeroizing::new(serde_json::from_str::<String>(literal).context("Unsupported quoted document string")?)
+            };
+            let Some(marker) = Marker::parse(&value)? else { continue };
+            let replacement = marker.reprotect(change, algorithm)?.to_string();
+            rewritten.push_str(&text[cursor..token.start()]);
+            rewritten.push('"');
+            rewritten.push_str(&replacement);
+            rewritten.push('"');
+            if rewritten.len() > Self::MAX_BYTES {
+                anyhow::bail!("Updated sealed document exceeds the byte limit");
+            }
+            if change.target().is_some() {
+                by_envelope.insert(replacement, value);
+            } else {
+                by_envelope.insert(value.to_string(), Zeroizing::new(replacement));
+            }
+            cursor = token.end();
+        }
+        rewritten.push_str(&text[cursor..]);
+        let mut check = Self::parse(&rewritten)?;
+        let protected = if change.target().is_some() {
+            &mut check
+        } else {
+            &mut original
+        };
+        // A source being prepared for `seal --path` may not have any markers yet.
+        let mut changed = 0;
+        Self::open_markers(&mut protected.0, "$", &mut changed, &mut |marker| {
+            by_envelope
+                .get(&marker.to_string())
+                .cloned()
+                .context("Cannot update an indirect marker")
+        })?;
+        if check.0 != original.0 {
+            anyhow::bail!("Password edit changes other document fields");
+        }
+        Ok(rewritten)
+    }
 
     /// JSON is read as JSON. Anything else is read as HOCON, without access to the
     /// environment and without substitutions.
@@ -62,8 +126,8 @@ impl Document {
 
     /// Replace every marker by its plaintext. A document without a marker is an
     /// error: it was not sealed, or it is not the file the config means.
-    pub(crate) fn unseal(&mut self, secret: &Secret, keyring: &mut Keyring) -> Result<()> {
-        self.unseal_with(|marker| secret.open(marker, keyring))
+    pub(crate) fn unseal(&mut self, secret: &Secret, session: &mut Session) -> Result<()> {
+        self.unseal_with(|marker| secret.open(marker, session))
     }
 
     fn unseal_with(&mut self, mut open: impl FnMut(&Marker) -> Result<Zeroizing<String>>) -> Result<()> {
@@ -75,16 +139,32 @@ impl Document {
         Ok(())
     }
 
-    /// Replace the string at the RFC 6901 `pointer` by the marker that `seal`
-    /// makes of it.
-    pub(crate) fn seal_at(&mut self, pointer: &Pointer, seal: impl FnOnce(&str) -> Result<Marker>) -> Result<Marker> {
+    fn string_at(&mut self, pointer: &Pointer) -> Result<&mut String> {
         let target = self
             .0
             .pointer_mut(&pointer.0)
             .with_context(|| format!("JSON Pointer '{}' does not select a value", pointer))?;
-        let Value::String(plaintext) = target else {
+        let Value::String(text) = target else {
             anyhow::bail!("JSON Pointer '{}' must select a string value", pointer);
         };
+        Ok(text)
+    }
+
+    pub(crate) fn edit(&mut self, edit: &Edit, secret: &Secret, session: &mut Session) -> Result<Marker> {
+        match edit {
+            | Edit::Seal(pointer) => self.seal_at(pointer, |plaintext| secret.seal(plaintext, session)),
+            | Edit::Wrap(pointer) => {
+                let text = self.string_at(pointer)?;
+                let original = Marker::parse(text)?.context("--wrap requires an existing sealed marker")?;
+                let marker = secret.wrap(&original, session)?;
+                *text = marker.to_string();
+                Ok(marker)
+            },
+        }
+    }
+
+    fn seal_at(&mut self, pointer: &Pointer, seal: impl FnOnce(&str) -> Result<Marker>) -> Result<Marker> {
+        let plaintext = self.string_at(pointer)?;
         if Marker::parse(plaintext)
             .with_context(|| format!("JSON Pointer '{}' selects a malformed sealed value", pointer))?
             .is_some()
@@ -301,19 +381,19 @@ mod tests {
     #[test]
     fn unseals_with_a_passphrase_and_refuses_a_secret_of_the_other_algorithm() -> Result<()> {
         let secret = Secret::passphrase("correct horse battery staple");
-        let mut keyring = Keyring::default();
+        let mut session = Session::default();
         let text = serde_json::json!({
-            "token": secret.seal("password-encrypted", &keyring)?.to_string(),
+            "token": secret.seal("password-encrypted", &session)?.to_string(),
         })
         .to_string();
 
         let mut document = Document::parse(&text)?;
-        document.unseal(&secret, &mut keyring)?;
+        document.unseal(&secret, &mut session)?;
         let value: Value = serde_json::from_str(&document.render()?)?;
         assert_eq!(value["token"], "password-encrypted");
 
         let ssh = Secret::Ssh(crate::ssh::Key::Material(Zeroizing::new("not-an-ssh-key".to_string())));
-        let mismatch = Document::parse(&text)?.unseal(&ssh, &mut keyring).unwrap_err();
+        let mismatch = Document::parse(&text)?.unseal(&ssh, &mut session).unwrap_err();
         assert!(format!("{mismatch:#}").contains("configured for SSH"), "{mismatch:#}");
         Ok(())
     }

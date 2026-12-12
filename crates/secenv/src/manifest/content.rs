@@ -3,6 +3,7 @@
 use {
     super::{sealed, secret::Secret},
     crate::{
+        auth::Session,
         environment::{Policy, SourceName, Sources},
         provider::{aws, gcp},
         ssh::Keyring,
@@ -245,14 +246,14 @@ impl Content {
 impl Variable {
     pub(crate) fn resolve(
         &self,
-        keyring: &mut Keyring,
+        session: &mut Session,
         sources: &Sources,
         policy: &Policy,
         base: &Path,
     ) -> Result<Zeroizing<String>> {
         match self {
-            | Self::Sealed(value) => value.open(keyring, sources, policy, base),
-            | Self::Content(content) => content.resolve(keyring, sources, policy, base),
+            | Self::Sealed(value) => value.open(session, sources, policy, base),
+            | Self::Content(content) => content.resolve(&mut session.keyring, sources, policy, base),
         }
     }
 

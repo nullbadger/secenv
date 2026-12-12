@@ -29,7 +29,7 @@ GOAL: the command works with a value of the attacker's choice
 AND
 ├─ write access to the repository
 └─ a value that decrypts
-   OR ├─ SSH mode: seal anything to the public key
+   OR ├─ SSH: public key plus profile password if required
       ├─ any mode: copy a marker from another field or profile
       ├─ any mode: put back an older marker
       └─ change a field of a sealed document that holds no marker
@@ -109,7 +109,7 @@ AND
 | <a id="ab-004"></a>AB-004 | The author of a fork's pull request wants the CI key | [J1](../architecture/runtime.md#j1) in CI on their branch | The job unlocks with their config | [T-001](execution.md#t-001), [T-012](identity.md#t-012) |
 | <a id="ab-005"></a>AB-005 | The author of an issue wants an agent to leak | [J2](../architecture/runtime.md#j2) in an agent session | The agent prints exports into its context | [T-019](platform.md#t-019) |
 | <a id="ab-006"></a>AB-006 | An operator in a hurry commits everything | [J1](../architecture/runtime.md#j1) with an in-place file | The plaintext is pushed | [T-004](storage.md#t-004) |
-| <a id="ab-007"></a>AB-007 | A former colleague reads new secrets | The repository history and an old key | Values sealed after they left decrypt | [T-015](identity.md#t-015) |
+| <a id="ab-007"></a>AB-007 | A former colleague reads new secrets | The repository and all retained credentials | New values under unchanged credentials decrypt | [T-015](identity.md#t-015) |
 | <a id="ab-008"></a>AB-008 | A confined tool wants out of its confinement | [J5](../architecture/runtime.md#j5) on the operator's next run | A file outside the sandbox has their content | [T-006](storage.md#t-006) |
 | <a id="ab-009"></a>AB-009 | Someone with cloud write access wants developer machines | [J1](../architecture/runtime.md#j1) with an env file from the cloud | A changed `PATH` takes effect everywhere | [T-018](execution.md#t-018) |
 
@@ -118,7 +118,7 @@ AND
 | Pack | Status | Key threats | N/A reason or note |
 |------|--------|-------------|--------------------|
 | T Multi-tenant isolation | Addressed as isolation between OS users and between the repository and its operator | [T-001](execution.md#t-001), [T-002](execution.md#t-002), [T-006](storage.md#t-006), [T-009](identity.md#t-009), [T-010](execution.md#t-010), [T-022](storage.md#t-022) | No tenants: one user per run. Profiles are not an isolation boundary (1.11) |
-| I Identity, session, federation | Addressed | [T-014](identity.md#t-014), [T-015](identity.md#t-015), [T-019](platform.md#t-019) | No sessions, tokens, or federation. Identity is key possession, plus local gates |
+| I Identity, session, federation | Addressed | [T-014](identity.md#t-014), [T-015](identity.md#t-015), [T-019](platform.md#t-019) | Invocation-local credentials: entry key plus any profile password for markers. OS checks are local. No hosted sessions or federation |
 | Z Authorization and business logic | Addressed | [T-001](execution.md#t-001), [T-002](execution.md#t-002), [T-018](execution.md#t-018), [T-027](identity.md#t-027) | The "business logic" is what a config may decide. Fail-closed behaviour is listed in 1.14 |
 | D DoS and abuse | Addressed | [T-020](platform.md#t-020), [T-011](execution.md#t-011) | Multiple sources, retries and parallel jobs can multiply provider requests, consume quota and incur cost. Deployment budgets are UNVERIFIED. No global request or time budget |
 | C Cloud control plane and misconfiguration | Addressed for what secenv touches | [T-018](execution.md#t-018), [T-004](storage.md#t-004) | secenv hosts nothing. IAM, key ownership, and audit logs are the operator's (3.5) |

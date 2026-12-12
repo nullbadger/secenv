@@ -21,7 +21,7 @@ From the repository root, run `mdbook serve docs --open` to read the complete ha
 - 🔐 **SSH-key encryption**: Encrypt to an `ssh-ed25519` or `ssh-rsa` public key and decrypt with the matching OpenSSH private key. Key material can come from a file, literal, environment variable, GCP Secret Manager, or AWS Secrets Manager
 - ☁️ **Cloud secret managers**: Fetch SSH keys or passphrases at runtime via `gcloud` or the AWS CLI
 - 🗂️ **Profiles**: Organize variables by profile (dev, staging, prod, …)
-- 🪪 **Profile gates**: Optionally require the current user's system biometrics or password, a dedicated profile password, or both before unlock and seal
+- 🪪 **Profile protection**: Add password encryption to sealed values and optionally require OS authentication before unlock and seal
 - 📄 **Temporary files**: Create temporary files with plain or encrypted content that are automatically cleaned up after command execution
 - **Sealed HOCON/JSON**: Decrypt marked scalar values in place or render them from templates for the command lifetime
 - 🧪 **Docs & tooling**: Built-in manual and shell completion generators
@@ -348,7 +348,19 @@ Name and value are single-quoted, so a POSIX shell that evaluates the lines expa
 
 ## Profile authentication
 
-Each profile can require the current user's system biometrics or password, a dedicated profile password, or both. The checks are independent. Omit `auth` to keep the previous behavior. Both run before `unlock` or `seal` resolves any secret.
+**`secenv auth password set` adds password encryption to existing and future sealed values.** Unlocking those markers requires both the profile password and the original SSH private key, PKCS#11 token or Argon2id passphrase.
+
+```bash
+# Add a password or change the existing one.
+secenv auth password set --profile production
+
+# Remove the password layer and keep the original entry encryption.
+secenv auth password unset --profile production
+```
+
+Both commands edit `secenv.conf`, the profile's in-place sealed documents and its template **sources**. Use `--config` to select another config. The default profile is `default`. When a password is set, enter the current one first. `set` then asks for the new password twice. There is no verifier to copy and paste.
+
+`auth.system` adds a local check. When both settings are present, secenv checks the system first, then the profile password, before resolving secret sources.
 
 ```hocon
 profiles.production.auth {
@@ -360,23 +372,16 @@ profiles.production.auth {
   #        otherwise the current user's password from the terminal, not stdin.
   system = true
 
-  # Quoted Argon2id verifier from `secenv auth password`. The `$` characters are
-  # literal only inside quotes.
+  # Written by `secenv auth password set`.
   password = "$argon2id$v=19$m=19456,t=2,p=1$..."
 }
 ```
 
-Generate a verifier and paste it into the profile. secenv does not rewrite the config, because round-tripping HOCON would discard comments and substitutions. The verifier must be Argon2id version 19 with 19 MiB to 1 GiB of memory, 2 to 64 iterations, 1 to 16 lanes, a salt of at least 8 bytes and a 32-byte hash. High settings can still exhaust a small machine.
-
-```bash
-secenv auth password
-```
-
-Supply that profile password with `--password`, or enter it at the prompt. The prompt reads the terminal, so it still works when `seal` is reading plaintext from stdin. `--password` can appear in shell history and process listings; prefer the prompt for interactive use.
+For `unlock` or `seal`, enter the profile password at the prompt or supply `--password`. The prompt reads the terminal, so it still works when `seal` is reading plaintext from stdin. `--password` can appear in shell history and process listings; prefer the prompt for interactive use.
 
 ```bash
 secenv unlock --profile production
-secenv seal --profile production --password "$PROFILE_PASSWORD" --env-var DATABASE_PASSWORD
+printf %s 'example' | secenv seal --profile production --env-var DATABASE_PASSWORD
 ```
 
 `auth.system` asks the OS to authenticate the current account. This does not prove that a person is physically present. The password prompt reads the terminal, not piped input.
@@ -387,7 +392,25 @@ On Linux, glibc builds load the system PAM library and ask the `sudo` stack. A f
 
 On any other platform, or when the platform cannot show its prompt, the command fails.
 
-These gates apply to the secenv binary you run. Editing the config or replacing the binary can remove them. They do not re-encrypt sealed values.
+The extra encryption covers `sealed` variables and markers in `sealed.files` and `sealed.templates`. `plain` values, raw `secure` age files, direct cloud responses, imports and unmarked fields keep their own storage formats. For those sources the password is a local check only, as is `auth.system` for all sources.
+
+Use a strong, unique profile password, distinct from the entry passphrase or key unlock password. Both the verifier and the encrypted envelope allow offline password guesses. Keep recovery material outside the checkout. Losing either required secret can make the data unrecoverable.
+
+### Migrating existing markers
+
+Run `secenv auth password set` once for the profile. It wraps each key-only marker and rewraps existing password envelopes under the new password. It handles nested objects and arrays, keeps empty variable placeholders, and leaves unmarked values alone. It does not use the entry key or decrypt the application secret. This also works with a public SSH key alone. Check that the original markers unlock before migrating; the password command cannot verify the inner keys.
+
+Keep a trusted copy of the original encrypted files and use an idle checkout. Give each profile its own sealed sources. Use literal password and marker fields: the editor refuses ambiguous edits or changes that would affect another profile through a substitution. It validates the batch before writing, updates the config last and uses the [recovery journal](#cleanup-and-interrupted-runs) for rollback. The journal can contain the previous config and encrypted documents. Keep the same private state directory and review the resulting diff before committing the files together.
+
+If you add a single key-only marker to a password-protected profile, `unlock` refuses that marker. To upgrade it separately using the original decryption key, use `seal --wrap`. Paste the printed variable marker into `value`. For a document, `--path` updates the source directly. Use the output name for a template.
+
+```bash
+secenv seal --profile production --wrap --env-var DATABASE_PASSWORD
+secenv seal --profile production --wrap --for ./application.conf --path /database/password
+secenv seal --profile production --wrap --for ./generated/credentials.json --path /service/token
+```
+
+**History and rotation:** Changing the password rewraps existing ciphertext. Historical copies retain their old protection. Rotate the upstream secret if earlier copies could be exposed. Editing or deleting `auth.password` by hand cannot remove encryption. See [password updates](decisions/0011-password-updates.md).
 
 ## Temporary files
 
@@ -447,6 +470,20 @@ secenv unlock --profile production -- kubectl get pods
 
 The `ENC[...]` marker format works both inside managed HOCON/JSON documents and directly in `profiles.<profile>.env.vars`.
 
+With `auth.password` set, `seal` encrypts a complete entry marker inside a password marker. Only the outer marker appears in the file. For example, `unlock` opens an SSH value in two steps:
+
+```text
+ENC[PASSWORD.V1,<base64-envelope>]       stored in the file
+  ↓ profile password
+ENC[SSH,<base64-age-file>]               in memory
+  ↓ SSH private key or token
+plaintext
+```
+
+For a passphrase entry the inner marker is `ENC[ARGON2ID.XCHACHA20.POLY1305,…]`. A visible inner marker would let an entry-key holder skip the password, so it never appears alongside the outer ciphertext. Earlier combined `+PASSWORD.V1` markers still open with both credentials. See [the nested format](decisions/0010-nested-markers.md).
+
+The examples below show the key-only markers used without `auth.password`.
+
 ### Inline profile environment values
 
 Use `sealed` for profile variables that should store only ciphertext in `secenv.conf`:
@@ -465,7 +502,7 @@ profiles.production.env.vars {
 }
 ```
 
-During `unlock`, each complete marker is decrypted and the plaintext becomes the variable's value. The configured algorithm must match the marker. Both are checked when the config is loaded: `value` is one complete marker of that algorithm, or empty until the value is sealed. Anything else is refused, and the error does not repeat it. `KEY.secure` values hold a raw age file encrypted to an SSH key; use `KEY.sealed` for the shared marker format and Argon2id support.
+During `unlock`, each complete marker is decrypted and the plaintext becomes the variable's value. Config loading checks the marker format and any visible entry algorithm. A nested entry's algorithm is checked after the password opens the envelope, before entry decryption. Leave `value` empty until the value is sealed. `KEY.secure` values hold a raw age file encrypted to an SSH key; use `KEY.sealed` for the shared marker format and Argon2id support.
 
 Generate a marker for a configured profile variable and write it to stdout:
 
@@ -478,9 +515,9 @@ Paste the emitted marker into the variable's `value` field. Secenv does not rewr
 
 ### Sealed HOCON and JSON documents
 
-Profiles can decrypt individual string values inside existing HOCON or JSON documents. Each file or template selects SSH or Argon2id/XChaCha20-Poly1305 and loads its own key material from a literal, file, environment variable, GCP Secret Manager, or AWS Secrets Manager. All documents are decrypted before any plaintext document is written. Anyone with the SSH public key can create a valid ciphertext. Neither format binds a marker to a field, profile, or revision. Check the recipient independently before sealing.
+Profiles can decrypt individual string values inside existing HOCON or JSON documents. Each file or template selects SSH or Argon2id/XChaCha20-Poly1305 and loads its own key material from a literal, file, environment variable, GCP Secret Manager, or AWS Secrets Manager. All documents are decrypted before any plaintext document is written. Anyone with the SSH public key can create a key-only ciphertext. The password layer authenticates the algorithm and payload. Neither format binds a marker to a field, profile, author or revision. Check the recipient independently before sealing.
 
-SSH markers contain a base64-encoded [age](https://age-encryption.org) file encrypted to one `ssh-ed25519` or `ssh-rsa` public key. The same file decrypts with `age -d -i <private key>`. ECDSA and `sk-` security keys cannot encrypt.
+Key-only SSH markers contain a base64-encoded [age](https://age-encryption.org) file encrypted to one `ssh-ed25519` or `ssh-rsa` public key. The decoded file decrypts with `age -d -i <private key>`. A password-wrapped payload cannot be passed directly to `age`. ECDSA and `sk-` security keys cannot encrypt.
 
 ```hocon
 database {
@@ -595,7 +632,7 @@ secenv seal \
   --path /service/token
 ```
 
-Path mode uses RFC 6901 JSON Pointers, including `/database/password`, `/key.with.dots`, and `/items/0`. Escape `~` as `~0` and `/` inside a key as `~1`; an empty pointer selects the document root. The selected value must exist and be a plaintext string. Path mode materializes the updated document as canonical JSON, so HOCON comments and formatting are not preserved.
+Path mode uses RFC 6901 JSON Pointers, including `/database/password`, `/key.with.dots`, and `/items/0`. Escape `~` as `~0` and `/` inside a key as `~1`; an empty pointer selects the document root. Select a plaintext string for normal sealing or an existing key-only marker for `--wrap`. Path mode writes the updated document as canonical JSON, so HOCON comments and formatting are not preserved.
 
 Path sealing rejects HOCON substitutions because they can alias the plaintext selected for encryption. For example:
 
@@ -844,12 +881,14 @@ Behavior:
 - On successful cleanup `secenv` restores in-place files and removes or restores template outputs. An interruption or failed restore can leave plaintext behind. See [Limits](#limits).
 
 ### seal
-Encrypt a value using the SSH key or Argon2id passphrase configured for a sealed document or profile environment variable.
+Encrypt a value using the configured SSH key or Argon2id passphrase, plus the profile password when configured.
 
 ```bash
 secenv seal --for <configured-path> [VALUE] [OPTIONS]
 secenv seal --for <configured-path> --path <json-pointer> [OPTIONS]
 secenv seal --env-var <name> [VALUE] [OPTIONS]
+secenv seal --wrap --env-var <name> [OPTIONS]
+secenv seal --wrap --for <configured-path> --path <json-pointer> [OPTIONS]
 
 Options:
   -c, --config <path>     Path to config (default: secenv.conf)
@@ -857,19 +896,21 @@ Options:
       --for <path>        Configured in-place path or template output path
       --env-var <name>    Profile environment variable configured with sealed content
       --path <json-pointer> RFC 6901 pointer to one string in the configured source document
+      --wrap              Add profile password encryption to an existing key-only marker
       --password <password> Profile password required by auth.password
 ```
 
-Exactly one of `--for` or `--env-var` is required. Without `--path`, plaintext comes from positional `VALUE`, or exactly from piped stdin when `VALUE` is omitted, and the marker is written to stdout. Direct values may be exposed through shell history and process listings. With `--path`, `VALUE` is rejected, the selected source document is updated, and the resulting marker is also written to stdout. `--path` is valid only with `--for`; `--env-var` never rewrites the manifest.
+Exactly one of `--for` or `--env-var` is required. Without `--path` or `--wrap`, plaintext comes from positional `VALUE`, or exactly from piped stdin when `VALUE` is omitted, and the marker is written to stdout. Direct values may be exposed through shell history and process listings. With `--path`, `VALUE` is rejected, the selected source document is updated, and the resulting marker is also written to stdout. `--path` is valid only with `--for`; `--env-var` never rewrites the manifest. For `--wrap`, see [migration](#migrating-existing-markers).
 
 ### auth password
-Print an Argon2id verifier for `profiles.<name>.auth.password`.
+Add, rotate or remove password protection on a profile and rewrite the affected files.
 
 ```bash
-secenv auth password
+secenv auth password set   [-c <config>] [-p <profile>] [--password-stdin]
+secenv auth password unset [-c <config>] [-p <profile>] [--password-stdin]
 ```
 
-The password is prompted twice on the terminal and is not accepted as an argument. Only the verifier is written to stdout.
+By default secenv prompts on the terminal without echo. For automation, `--password-stdin` reads UTF-8 lines from a pipe or file, ending at EOF. Supply the current password if configured, followed by the new password once for `set`. First-time `set` and `unset` each take one line. Rotation takes two lines. Missing, extra or empty passwords fail. This option does not bypass `auth.system`. See [profile authentication](#profile-authentication).
 
 ### man
 Render the manual pages or markdown help.
@@ -920,7 +961,7 @@ Notes:
 - SSH decryption errors: Ensure the private key is an OpenSSH `ssh-ed25519` or `ssh-rsa` key and corresponds to the age file. A passphrase-protected key prompts once; the passphrase is not stored in the config. Encrypted PEM keys are not supported. Convert one with `ssh-keygen -p -o -f <key>`.
 - Sealed value errors: Ensure each marker uses `ENC[SSH,<base64>]` or `ENC[ARGON2ID.XCHACHA20.POLY1305,<base64>]` and matches its file or profile-variable configuration.
 - System authentication errors: `auth.system` requires an interactive prompt for the current user. It cannot be skipped with a piped password. On macOS, enter that user's password in the system dialog when Touch ID is unavailable. On Linux, the `sudo` PAM stack must be installed and `/dev/tty` must be available.
-- Profile password errors: Generate the verifier with `secenv auth password` and quote it in HOCON. Pass the same password with `--password` or at the prompt. A password passed to a profile that does not set `auth.password` is rejected.
+- Profile password errors: Use `secenv auth password set` to enable or rotate a password. Use `unset` with the current password to remove it. If the verifier was edited by hand, recover its original value and password before retrying.
 - File cleanup errors: Live cleanup failures cause a nonzero exit. Check the actual outputs and journal. A later recovery attempt can miss moved files or discard entries with inaccessible parent directories.
 
 ## Testing

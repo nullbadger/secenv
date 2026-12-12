@@ -4,12 +4,12 @@
 |------|-------|
 | Mode / depth | `bootstrap` / `deep` |
 | Provenance | Code and three rounds of [review evidence](assurance/history.md). No owner interview |
-| Target / ref | `secenv` working tree on top of commit `6f4a191`, with the uncommitted refactor of 2026-12-12 |
+| Target / ref | `secenv` working tree on top of `2ceb8b3`, including the profile encryption change |
 | Cloud / tenancy | None hosted. Calls GCP Secret Manager and AWS Secrets Manager through `gcloud` and `aws`. Tenancy: `single` (one OS user per run) |
 | Status | draft |
 | Authors / reviewers | Drafted by an AI agent for the maintainer. No human review yet |
 | Date | 2026-12-12 |
-| Parent model | none |
+| Parent model | Draft 3. [Password update delta](security/roadmap.md#7-changelog) |
 | Skill | saas-threat-model@2 |
 
 **Decision for operators:** unlock only reviewed checkouts with trusted commands and sources. If a deployment cannot tolerate a persistent plaintext copy, do not render files on a persistent volume. Even a successful exit cannot establish that no copy exists. See [Operating safely](operations.md).
@@ -35,7 +35,7 @@ This is a single, multi-chapter model. Architecture chapters supply its system d
 | ID | Risk | One line |
 |----|------|----------|
 | [T-001](security/execution.md#t-001) | High | Whoever can change the repository can make the operator's own command run their program with the decrypted secrets. The config is code, and nothing asks the operator whether a changed config is still trusted |
-| [T-002](security/execution.md#t-002) | High | Whoever can change the repository can replace or move sealed values. In SSH mode a valid value needs the public key only |
+| [T-002](security/execution.md#t-002) | High | A public key alone can create a key-only SSH marker. [Password encryption](decisions/0009-password.md) adds a required secret, but still allows moving or replaying markers under the same credentials |
 | [T-004](security/storage.md#t-004) | High | Plaintext stays on persistent storage through paths that secenv does not control: a commit during an unlock, logs and caches of other tools, copies by backup or sync |
 | [T-005](security/storage.md#t-005) | High | Plaintext stays on disk after secenv dies in a way that neither it nor its guard can handle, or when recovery cannot find or trust what it recorded |
 | [T-016](security/platform.md#t-016) | High | Package metadata still uses a former account name. The release workflow does not bind the reviewed tree, tag, signer and distributed version together |

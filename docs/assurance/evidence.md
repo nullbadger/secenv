@@ -2,9 +2,20 @@
 
 Check a result against its date and revision. “Run” means an observed outcome, “Code” a source-level conclusion. Historical commands describe controlled checks, not instructions to use a real account. Reported results are not reruns for this handbook. See [limits and side effects](history.md) and [current finding status](findings.md).
 
+## 2026-12-12 · Password encryption on the refactored working tree
+
+| ID | Basis and check | Result |
+|---|---|---|
+| <a id="x56"></a>X56 | Run. macOS pseudo-terminal with immediate synthetic replies and a custom config and profile | Before the fix, the terminal echoed a reply sent as soon as the prompt appeared. After disabling echo before printing, confirmation mismatch, first set, incorrect current password, rotation and unset behaved as expected. Echo was restored after each invocation. No verifier or password appeared in the transcript. Abrupt termination and OS authentication were not tested |
+| <a id="x55"></a>X55 | Run. [Password changes](../decisions/0011-password-updates.md). `cargo test --locked --offline` on macOS arm64 and non-root Linux glibc aarch64 (offline container) | 223 passed on each. Exercised JSON and HOCON updates, repeated markers, other profiles, nested templates, missing keys, wrong credentials, alias refusal, tampering, restoration of inner markers and rollback on a late config edit. Clippy with warnings denied passed for macOS and Linux GNU and musl aarch64 |
+| <a id="x54"></a>X54 | Run. Nested markers ([ADR 0010](../decisions/0010-nested-markers.md)). `cargo test --locked --offline` on macOS arm64 and non-root Linux glibc aarch64 (offline container) | 218 passed on each. Opened an independent OpenSSL/libsodium vector, recovered exact inner marker text, read both combined formats and rejected malformed, repeated or mismatched layers. CLI tests exercised nested writes, migration and cleanup |
+| <a id="x53"></a>X53 | Run. `cargo test --locked --offline` on macOS arm64 and non-root Linux glibc aarch64 (offline container). New cases in `sealed::tests` and `cli::end_to_end` for [ADR 0009](../decisions/0009-password.md) | 217 passed on each. Independent OpenSSL Argon2id and libsodium XChaCha20-Poly1305 vectors opened. Checked SSH and passphrase round trips, wrong or missing credentials, removed/replaced verifier, altered envelope and label, explicit migration, mixed templates, child suppression, restoration and cleanup. No hardware token test |
+
+The first Linux fixture put the provider stand-ins below world-writable `/tmp`. The provider trust check refused both. The successful run used the test account's home for the build directory. Provider checks used stand-ins throughout.
+
 ## 2026-12-12 · Refactor on 6f4a191
 
-These are the latest checks of the refactor. [X49](#x49) and [X50](#x50) are intermediate results. The independent script and mutation runner are not part of the repository.
+These checks predate profile password encryption. [X49](#x49) and [X50](#x50) are intermediate results. The independent script and mutation runner are not part of the repository.
 
 | ID | Basis and check | Result |
 |---|---|---|

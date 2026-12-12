@@ -7,9 +7,9 @@ use {
         *,
     },
     crate::{
+        auth::Session,
         environment::{Name, Policy, Sources},
         sealed::Algorithm,
-        ssh::Keyring,
     },
 };
 
@@ -54,7 +54,7 @@ impl Profile {
 
     fn resolve(&self, name: &str, base: &Path) -> Result<Zeroizing<String>> {
         self.variable(name)
-            .resolve(&mut Keyring::default(), &Sources::default(), &Policy::default(), base)
+            .resolve(&mut Session::default(), &Sources::default(), &Policy::default(), base)
     }
 }
 
@@ -195,12 +195,12 @@ fn a_sealed_variable_is_sealed_and_opened_with_its_secret() -> Result<()> {
     };
     let marker = value.seal(
         "database-password",
-        &Keyring::default(),
+        &Session::default(),
         &Sources::default(),
         &Policy::default(),
         Path::new("."),
     )?;
-    assert_eq!(marker.algorithm(), Algorithm::Argon2id);
+    assert_eq!(marker.visible_algorithm(), Some(Algorithm::Argon2id));
 
     let sealed = Manifest::default_profile(&config(&marker.to_string()))?;
     assert_eq!(
